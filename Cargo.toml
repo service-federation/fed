@@ -51,8 +51,12 @@ thiserror = "1.0"
 anyhow = "1.0"
 miette = { version = "7.0", features = ["fancy"] }
 
-# HTTP client for health checks
-reqwest = { version = "0.12", features = ["json"] }
+# HTTP client for health checks and Service Federation Cloud
+reqwest = { version = "0.13", features = ["json"] }
+# reqwest uses rustls without this feature, which offers the post-quantum
+# X25519MLKEM768 key exchange last, so servers pick classical X25519. With it,
+# the hybrid comes first and X25519 stays available for older servers.
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 
 # Regex for template parsing
 regex = "1.10"
@@ -123,6 +127,11 @@ assert_cmd = "2.0"
 predicates = "3.1"
 proptest = "1.5"
 rexpect = "0.5"
+# For the TLS key exchange test: a local TLS server that records which groups
+# the cloud client offers. Default features stay off, because test builds share
+# features with the release build and could hide a missing release feature.
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 
 # The profile that 'dist' will build with
 [profile.dist]
