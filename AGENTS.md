@@ -32,6 +32,11 @@ When touching this code, keep the contract intact:
   argument, a message or a log line.
 - Login must verify the server's `x-fed-api-version: 2` response before using
   a pairing code. Missing or different values mean an incompatible server.
+- Cloud HTTPS must offer the hybrid post-quantum key exchange X25519MLKEM768
+  first, with X25519 as the fallback. Recorded traffic can otherwise be
+  decrypted once large quantum computers exist. reqwest's rustls does not
+  prefer it on its own, so `Cargo.toml` has a direct `rustls` dependency with
+  the `prefer-post-quantum` feature. `cloud::tls_tests` fails if it is lost.
 - The server side lives in the `service-federation-cloud` repo; its agent docs
   (`app/AGENTS.md` there) describe the same contract from the server's view.
   Change the two together.
