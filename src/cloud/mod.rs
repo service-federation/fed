@@ -2273,3 +2273,105 @@ mod secret_write_tests {
         assert!(valid_secret_name(&"A".repeat(128)));
     }
 }
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Records the key exchange groups a client offers, in its order of
+    /// preference, and serves one fixed certificate.
+    #[derive(Debug)]
+    struct RecordOfferedGroups {
+        offered: std::sync::Mutex<Vec<rustls::NamedGroup>>,
+        key: std::sync::Arc<rustls::sign::CertifiedKey>,
+    }
+
+    impl rustls::server::ResolvesServerCert for RecordOfferedGroups {
+        fn resolve(
+            &self,
+            hello: rustls::server::ClientHello<'_>,
+        ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+            *self.offered.lock().unwrap() = hello.named_groups().unwrap_or_default().to_vec();
+            Some(self.key.clone())
+        }
+    }
+
+    /// Traffic recorded today can be decrypted later by anyone with a large
+    /// quantum computer, unless the key exchange is post-quantum. The cloud
+    /// client must offer the hybrid X25519MLKEM768 group first, so a server
+    /// that supports it uses it, and a server that does not still gets X25519.
+    #[tokio::test]
+    async fn cloud_client_prefers_post_quantum_key_exchange() {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca)
+            .unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                leaf_key.serialize_der(),
+            )))
+            .unwrap();
+        let resolver = Arc::new(RecordOfferedGroups {
+            offered: std::sync::Mutex::new(Vec::new()),
+            key: Arc::new(rustls::sign::CertifiedKey::new(
+                vec![CertificateDer::from(leaf.der().to_vec())],
+                signing_key,
+            )),
+        });
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver.clone());
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = tls.read(&mut request).await;
+            tls.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let client = client_builder()
+            .tls_certs_only([reqwest::Certificate::from_der(ca.der()).unwrap()])
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let res = client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 204);
+
+        let offered = resolver.offered.lock().unwrap().clone();
+        assert_eq!(
+            offered.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "the cloud client must offer X25519MLKEM768 first, but offered {offered:?}"
+        );
+        assert!(
+            offered.contains(&rustls::NamedGroup::X25519),
+            "the cloud client must still offer X25519 for servers without post-quantum support, but offered {offered:?}"
+        );
+    }
+}
