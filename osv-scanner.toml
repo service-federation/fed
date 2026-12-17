@@ -12,3 +12,31 @@ fed uses to read fed.yaml and is itself deprecated. No patched version exists.
 The advisory reports no vulnerability, only that nobody maintains the crate.
 Leaving it needs a switch to another YAML crate, which is a separate change.
 """
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+ignoreUntil = 2027-03-31
+reason = """
+SQLite before 3.54.0 can return uninitialized page-cache memory when it opens
+a crafted database together with a crafted -wal file. fed opens only
+.fed/lock.db in the project folder. To plant both files, an attacker has to
+control the repository, and that repository's fed.yaml already runs any command
+on `fed start`. The fix is rusqlite 0.41, which needs a tokio-rusqlite release
+that supports it. That upgrade is a separate change.
+"""
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-31
+reason = """
+chrono is marked unmaintained. The advisory reports no vulnerability. Moving fed
+to another date and time crate is a separate change.
+"""
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0441"
+ignoreUntil = 2027-03-31
+reason = """
+pin-utils is marked unmaintained. The advisory reports no vulnerability. It
+comes in through nix 0.25, which rexpect uses in the terminal tests.
+"""

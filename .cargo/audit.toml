@@ -1,0 +1,4 @@
+# Advisories that `cargo audit` accepts. Keep this list in step with
+# osv-scanner.toml, which holds the reason and the expiry for each entry.
+[advisories]
+ignore = ["RUSTSEC-2026-0459"]
