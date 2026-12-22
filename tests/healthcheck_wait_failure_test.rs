@@ -169,3 +169,31 @@ entrypoint: api
     assert!(!alive, "the service this start spawned is still running");
     assert!(!work_dir.path().join("api.started").exists());
 }
+
+/// A row left behind by a failed start reads as a start in progress, which the
+/// next one waits two minutes for. `fed start` exits as soon as the start
+/// returns, so the row has to be gone by then.
+#[tokio::test]
+async fn a_failed_start_has_removed_its_registration_when_it_returns() {
+    let config = support::parse_checked(
+        "services:\n  web:\n    process: sleep 1\n    install: exit 1\nentrypoint: web\n",
+    );
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut orchestrator =
+        support::new_orchestrator_for_test(config, work_dir.path().to_path_buf())
+            .await
+            .unwrap();
+    orchestrator.initialize().await.unwrap();
+
+    orchestrator.start("web").await.unwrap_err();
+
+    // On this single-threaded runtime, work the start only spawned has not
+    // run before this query is queued.
+    let row = orchestrator
+        .state_tracker
+        .read()
+        .await
+        .get_service("web")
+        .await;
+    assert!(row.is_none(), "{row:?}");
+}
