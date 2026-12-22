@@ -49,6 +49,26 @@ impl ComposeScope {
             Self::Isolated(id) | Self::Throwaway(id) => Some(id),
         }
     }
+
+    /// The Compose project this stack runs `compose_file` in.
+    ///
+    /// Format: `fed-{hash of the path}`, or `fed-{scope}-{hash}` for a throwaway
+    /// stack. The scope comes first because fed finds what a stack left behind
+    /// by its `fed-{scope}-` prefix.
+    pub fn project_name(&self, compose_file: &Path) -> String {
+        let hash = crate::service::hash_work_dir(compose_file);
+        match self {
+            Self::Throwaway(id) => format!("fed-{id}-{hash}"),
+            _ => format!("fed-{hash}"),
+        }
+    }
+}
+
+/// A network with a name of its own that an imported file creates.
+#[derive(Debug, Clone, PartialEq)]
+struct CreatedNetwork {
+    file: PathBuf,
+    key: String,
 }
 
 /// A Compose volume the project owns.
@@ -117,6 +137,9 @@ pub struct ComposePlan {
     volumes: Vec<OwnVolume>,
     /// Networks with an explicit, non-external name.
     named_networks: Vec<String>,
+    /// Networks the file calls external that another imported file creates,
+    /// under this file's key for them.
+    sibling_networks: Vec<(String, CreatedNetwork)>,
 }
 
 impl ComposePlan {
@@ -212,10 +235,19 @@ impl ComposePlan {
                     ));
                 }
             }
-            if !self.named_networks.is_empty() {
+            let own = self
+                .named_networks
+                .iter()
+                .map(|key| (key, format!("{project}_{key}")));
+            // Where the other file's network goes, this one has to follow.
+            let followed = self.sibling_networks.iter().map(|(key, other)| {
+                let project = scope.project_name(&other.file);
+                (key, format!("{project}_{}", other.key))
+            });
+            let networks: Vec<(&String, String)> = own.chain(followed).collect();
+            if !networks.is_empty() {
                 yaml.push_str("networks:\n");
-                for key in &self.named_networks {
-                    let name = format!("{project}_{key}");
+                for (key, name) in networks {
                     yaml.push_str(&format!("  {}:\n    name: {}\n", json!(key), json!(name)));
                 }
             }
@@ -303,6 +335,7 @@ pub fn expand(config: &mut Config, work_dir: &Path) -> Result<()> {
             .collect(),
         parameters: HashSet::new(),
     };
+    let mut inspected = Vec::new();
     for import in imports {
         let options = import.options();
         let path = absolute_path(work_dir, &options.file)?;
@@ -315,9 +348,47 @@ pub fn expand(config: &mut Config, work_dir: &Path) -> Result<()> {
         let user_override = override_beside(&path);
         let environment = environment_at_load(&options, &config.parameters);
         let model = inspect(&options, &path, user_override.as_deref(), &environment)?;
-        add_services(config, &options, &path, user_override, &model, &mut names)?;
+        inspected.push((options, path, user_override, model));
+    }
+    // All files first: one may join a network that a later one creates.
+    let created: HashMap<String, CreatedNetwork> = inspected
+        .iter()
+        .flat_map(|(_, path, _, model)| created_networks(path, model))
+        .collect();
+    for (options, path, user_override, model) in inspected {
+        add_services(
+            config,
+            &options,
+            &path,
+            user_override,
+            &model,
+            &created,
+            &mut names,
+        )?;
     }
     Ok(())
+}
+
+/// The networks `model` creates under a name it chooses, by that name.
+fn created_networks<'a>(
+    file: &'a Path,
+    model: &'a Value,
+) -> impl Iterator<Item = (String, CreatedNetwork)> + 'a {
+    own_resources(model, "networks").filter_map(|(key, value)| {
+        let name = value.get("name")?.as_str()?.to_string();
+        let network = CreatedNetwork {
+            file: file.to_path_buf(),
+            key: key.clone(),
+        };
+        explicitly_named(model, key, value).then_some((name, network))
+    })
+}
+
+/// Whether the file names the volume or network itself, instead of leaving it to
+/// Compose.
+fn explicitly_named(model: &Value, key: &str, value: &Value) -> bool {
+    let project = model.get("name").and_then(Value::as_str).unwrap_or("");
+    value.get("name").and_then(Value::as_str) != Some(&format!("{project}_{key}"))
 }
 
 /// The file `docker compose` uses in `dir` when it is not told which one, in
@@ -436,6 +507,7 @@ fn add_services(
     path: &Path,
     user_override: Option<PathBuf>,
     model: &Value,
+    created: &HashMap<String, CreatedNetwork>,
     names: &mut TakenNames,
 ) -> Result<()> {
     let services = model
@@ -473,9 +545,6 @@ fn add_services(
     // The healthcheck may be in the image, where Compose does not show it.
     let expected_healthy = waited_for("service_healthy");
 
-    let explicitly_named = |key: &str, value: &Value| {
-        value.get("name").and_then(Value::as_str) != Some(&format!("{project}_{key}"))
-    };
     let mut volumes = Vec::new();
     for (key, value) in own_resources(model, "volumes") {
         let mut name = match namespace {
@@ -490,7 +559,7 @@ fn add_services(
         volumes.push(OwnVolume {
             key: key.clone(),
             name,
-            fixed_name: explicitly_named(key, value)
+            fixed_name: explicitly_named(model, key, value)
                 .then(|| {
                     value
                         .get("name")
@@ -501,8 +570,19 @@ fn add_services(
         });
     }
     let named_networks: Vec<String> = own_resources(model, "networks")
-        .filter(|(key, value)| explicitly_named(key, value))
+        .filter(|(key, value)| explicitly_named(model, key, value))
         .map(|(key, _)| key.clone())
+        .collect();
+    let sibling_networks: Vec<(String, CreatedNetwork)> = model
+        .get("networks")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| value.get("external").and_then(Value::as_bool) == Some(true))
+        .filter_map(|(key, value)| {
+            let other = created.get(value.get("name")?.as_str()?)?;
+            (other.file != path).then(|| (key.clone(), other.clone()))
+        })
         .collect();
 
     for (compose_name, value) in services {
@@ -578,12 +658,16 @@ fn add_services(
                 .into_iter()
                 .flatten()
                 .map(|(key, _)| key.clone())
-                .filter(|key| own_resources(model, "networks").any(|(own, _)| own == key))
+                .filter(|key| {
+                    own_resources(model, "networks").any(|(own, _)| own == key)
+                        || sibling_networks.iter().any(|(sibling, _)| sibling == key)
+                })
                 .collect(),
             has_private_image_tag: image.is_some() && builds(value) && !image_pulled_elsewhere,
             project: project.to_string(),
             volumes: volumes.clone(),
             named_networks: named_networks.clone(),
+            sibling_networks: sibling_networks.clone(),
         };
         let imported = Service {
             compose_file: Some(path.to_string_lossy().to_string()),
@@ -863,6 +947,7 @@ mod tests {
             path,
             None,
             model,
+            &HashMap::new(),
             &mut TakenNames::default(),
         )
         .unwrap();
@@ -1165,6 +1250,50 @@ mod tests {
     }
 
     #[test]
+    fn a_network_another_file_creates_is_followed_in_isolation() {
+        let data = json!({
+            "name": "data",
+            "services": { "db": {} },
+            "networks": { "shared": { "name": "shop-net" } }
+        });
+        let app = json!({
+            "name": "app",
+            "services": { "client": { "networks": { "joined": null }, "container_name": "c" } },
+            "networks": { "joined": { "name": "shop-net", "external": true } }
+        });
+        let created = created_networks(Path::new("/repo/data.yaml"), &data).collect();
+        let mut config = Config::default();
+        add_services(
+            &mut config,
+            &options(),
+            Path::new("/repo/app.yaml"),
+            None,
+            &app,
+            &created,
+            &mut TakenNames::default(),
+        )
+        .unwrap();
+
+        for scope in [
+            ComposeScope::Isolated("iso-1".into()),
+            ComposeScope::Throwaway("iso-2".into()),
+        ] {
+            let client = override_for(&config, "client", &[], scope.clone());
+            let project = scope.project_name(Path::new("/repo/data.yaml"));
+            assert_eq!(
+                client["networks"]["joined"]["name"],
+                format!("{project}_shared")
+            );
+            assert_eq!(
+                client["services"]["client"]["networks"]["joined"]["aliases"],
+                json!(["c"])
+            );
+        }
+        let own = override_for(&config, "client", &[], ComposeScope::Checkout);
+        assert_eq!(own, Value::Null);
+    }
+
+    #[test]
     fn a_volume_an_older_fed_created_stays_in_use() {
         let config = imported();
         let plan = config.services["db"].compose_plan.as_ref().unwrap();
@@ -1221,6 +1350,7 @@ mod tests {
             path,
             None,
             &model(),
+            &HashMap::new(),
             &mut TakenNames::default(),
         )?;
         Ok(config)

@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -182,9 +182,8 @@ impl DockerComposeService {
             .get_startup_timeout()
             .unwrap_or(crate::orchestrator::DEFAULT_STARTUP_TIMEOUT);
 
-        // Generate project name based on compose file path
-        // This ensures services from the same compose file share a project
-        let project_name = Self::get_project_name(&compose_file_path, &scope);
+        // Services from the same compose file share a project.
+        let project_name = scope.project_name(&compose_file_path);
 
         Ok(Self {
             name: name.clone(),
@@ -216,31 +215,6 @@ impl DockerComposeService {
     /// Invalidate the cached health result (e.g. after start/stop transitions).
     async fn clear_health_cache(&self) {
         *self.health_cache.lock().await = (None, Instant::now());
-    }
-
-    /// Generate a short hash of the compose file path for project naming.
-    ///
-    /// Uses FNV-1a (32-bit) for deterministic, stable hashing across Rust versions.
-    /// The path is canonicalized first so that relative and absolute paths to the
-    /// same file produce the same project name.
-    fn hash_path(path: &Path) -> String {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let bytes = canonical.as_os_str().as_encoded_bytes();
-        let hash = super::fnv1a_32(bytes);
-        format!("{hash:08x}")
-    }
-
-    /// Get project name from hash of compose file path.
-    ///
-    /// Format: `fed-{hash}`, or `fed-{scope}-{hash}` for a throwaway stack. The
-    /// scope comes first because fed finds what a stack left behind by its
-    /// `fed-{scope}-` prefix.
-    fn get_project_name(compose_file_path: &Path, scope: &ComposeScope) -> String {
-        let hash = Self::hash_path(compose_file_path);
-        match scope {
-            ComposeScope::Throwaway(id) => format!("fed-{id}-{hash}"),
-            _ => format!("fed-{hash}"),
-        }
     }
 
     /// The override for this service, or `None` when the Compose file can run
