@@ -1,7 +1,7 @@
 //! `fed link [org/project]` — bind this checkout to a Cloud project.
 
 use crate::output::UserOutput;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use fed::cloud;
 use fed::parameter::secret::is_gitignored;
 use std::path::PathBuf;
@@ -27,7 +27,11 @@ pub async fn run_link(
     // Preserve the existing policy across a re-link — but normalize the removed
     // keychain mode, so re-linking is also how a checkout sheds the dead value
     // from its committed cloud.yaml.
-    let secret_cache = cloud::load_link(&work_dir)
+    let previous = cloud::load_link(&work_dir);
+    let same_project = previous
+        .as_ref()
+        .is_some_and(|link| link.org == org && link.project == project);
+    let secret_cache = previous
         .map(|link| link.secret_cache)
         .unwrap_or_default()
         .effective();
@@ -36,6 +40,11 @@ pub async fn run_link(
         project,
         secret_cache,
     };
+    // Cached values belong to the project they were fetched from.
+    let cache = fed::fed_dir::secrets_cache_path(&work_dir);
+    if !same_project && cache.exists() {
+        std::fs::remove_file(&cache).with_context(|| format!("removing {}", cache.display()))?;
+    }
     let path = cloud::save_link(&work_dir, &link)?;
     out.success(&format!(
         "Linked to {}/{} ({})",

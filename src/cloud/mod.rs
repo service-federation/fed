@@ -247,6 +247,26 @@ pub fn load_link(work_dir: &Path) -> Option<CloudLink> {
     serde_yaml::from_str(&raw).ok()
 }
 
+/// The vault project that cached values come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSource {
+    /// `None` when not signed in, where the server cannot be told.
+    pub url: Option<String>,
+    pub org: String,
+    pub project: String,
+}
+
+/// The vault project this checkout reads from now, or `None` when it isn't
+/// linked.
+pub fn vault_source(work_dir: &Path) -> Option<VaultSource> {
+    let link = load_link(work_dir)?;
+    Some(VaultSource {
+        url: load_credentials().map(|c| c.url.trim_end_matches('/').to_string()),
+        org: link.org,
+        project: link.project,
+    })
+}
+
 pub fn save_link(work_dir: &Path, link: &CloudLink) -> Result<PathBuf> {
     let path = link_path(work_dir);
     // Creates .fed/ with its self-ignoring .gitignore (which unignores cloud.yaml).
