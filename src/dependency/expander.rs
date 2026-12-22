@@ -16,6 +16,7 @@
 use crate::config::{Config, Dependency, DependsOn, HealthCheck, Parser, Service, ServiceType};
 use crate::dependency::GitOperations;
 use crate::error::{Error, Result};
+use crate::package::ServiceMerger;
 use crate::parameter::Resolver;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -195,12 +196,15 @@ impl<'a> ExternalServiceExpander<'a> {
                     format!("{}:{}", service_name, import_name)
                 };
 
-                let adjusted_service = self.adjust_imported_service(
+                let mut adjusted_service = self.adjust_imported_service(
                     import_service,
                     service_name,
                     &target_path,
                     &parameter_mapping,
                 )?;
+                if import_name == *target_service_name {
+                    adjusted_service = with_importer_settings(service_config, &adjusted_service)?;
+                }
 
                 let is_import = adjusted_service.service_type() == ServiceType::External;
                 config
@@ -303,12 +307,15 @@ impl<'a> ExternalServiceExpander<'a> {
     ) -> Result<Service> {
         let mut adjusted = import_service.clone();
 
-        // Adjust CWD to be relative to external repo
-        adjusted.cwd = Some(if let Some(ref cwd) = adjusted.cwd {
-            target_path.join(cwd).to_string_lossy().to_string()
-        } else {
-            target_path.to_string_lossy().to_string()
-        });
+        // Adjust CWD to be relative to external repo. A library's own import
+        // without one must not get it, or it would override the directory of
+        // the service that import brings in.
+        if adjusted.cwd.is_some() || adjusted.service_type() != ServiceType::External {
+            adjusted.cwd = Some(match adjusted.cwd {
+                Some(ref cwd) => target_path.join(cwd).to_string_lossy().to_string(),
+                None => target_path.to_string_lossy().to_string(),
+            });
+        }
 
         // Resolve templates in various fields
         if let Some(ref process) = adjusted.process {
@@ -373,6 +380,21 @@ impl<'a> ExternalServiceExpander<'a> {
             }
         })
     }
+}
+
+/// Apply what the importing config says about a `dependency:` service on top of
+/// the service it imports, the same way `extends:` does: the importer wins, and
+/// lists are combined. Its `depends_on` names the importer's own services.
+fn with_importer_settings(importer: &Service, imported: &Service) -> Result<Service> {
+    let mut service = importer.clone();
+    // These describe the import itself and are used up by it.
+    service.dependency = None;
+    service.service = None;
+    service.parameters.clear();
+    // Writing `depends_on: []` here never removed anything from a library.
+    service.explicit_empty.clear();
+    ServiceMerger::merge_service(&mut service, imported)?;
+    Ok(service)
 }
 
 /// Collect all services that need to be imported (target + dependencies).
@@ -677,5 +699,68 @@ services:
             .to_string();
 
         assert!(error.contains("imports it again"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_importers_settings_apply_to_the_imported_service() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        write_repo(
+            temp_dir.path(),
+            "lib",
+            r#"
+services:
+  helper: { process: echo helper }
+  web:
+    expose: true
+    process: echo web
+    environment: { MODE: lib, KEPT: lib }
+    depends_on: [helper]
+"#,
+        );
+        let parser = Parser::new();
+        std::fs::write(
+            temp_dir.path().join("fed.yaml"),
+            r#"
+dependencies: { ext: { repo: "file://lib" } }
+defaults:
+  environment: { MODE: default, FROM_DEFAULTS: "yes" }
+services:
+  db: { process: echo db }
+  imported:
+    dependency: ext
+    service: web
+    depends_on: [db]
+    environment: { MODE: app }
+"#,
+        )
+        .unwrap();
+        let config = parser
+            .load_config(temp_dir.path().join("fed.yaml"))
+            .unwrap();
+
+        let resolver = Resolver::new();
+        let expanded =
+            ExternalServiceExpander::new(&config, &resolver, temp_dir.path().to_path_buf())
+                .expand()
+                .await
+                .unwrap();
+
+        let imported = &expanded.services["imported"];
+        assert_eq!(imported.service_type(), ServiceType::Process);
+        assert_eq!(imported.environment["MODE"], "app");
+        assert_eq!(imported.environment["KEPT"], "lib");
+        // `defaults:` describes the project's own services, not a library's.
+        assert!(!imported.environment.contains_key("FROM_DEFAULTS"));
+        let mut depends_on: Vec<&str> = imported
+            .depends_on
+            .iter()
+            .map(|dep| dep.service_name())
+            .collect();
+        depends_on.sort();
+        assert_eq!(depends_on, ["db", "imported:helper"]);
+        assert_eq!(
+            imported.cwd.as_deref(),
+            temp_dir.path().join("lib").to_str()
+        );
     }
 }
