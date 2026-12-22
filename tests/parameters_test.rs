@@ -173,6 +173,10 @@ fn validate_reports_unknown_placeholders_and_circular_defaults() {
             "parameters:\n  A: { default: '{{B}}' }\n  B: { default: '{{A}}' }\nservices:\n  web: { process: sleep 1 }\n",
             "A -> B -> A",
         ),
+        (
+            "parameters:\n  A: { type: secret, generate: 'echo {{B}}' }\n  B: { type: secret, generate: 'echo {{A}}' }\nservices:\n  web: { process: sleep 1 }\n",
+            "Circular dependency",
+        ),
     ] {
         let (valid, stderr) = validate(yaml);
         assert!(!valid, "accepted: {yaml}");

@@ -546,7 +546,8 @@ impl Resolver {
                     // Explicit and .env values take precedence over defaults.
                     // Ports were already resolved by the allocator above as well;
                     // re-resolving a default would overwrite the selected value.
-                    if param.value.is_some() || param.is_port_type() {
+                    // A generator's output takes precedence as well.
+                    if param.value.is_some() || param.is_port_type() || param.has_generate() {
                         continue;
                     }
                     if let Some(default_value) = param.default.as_ref() {
@@ -1462,6 +1463,24 @@ parameters:
         assert_eq!(values["DB_NAME"], "app_main");
         assert_eq!(values["DB_UPPER"], "APP_MAIN");
         assert_eq!(values["LABEL"], "APP_MAIN!");
+    }
+
+    #[test]
+    fn a_generator_wins_over_its_own_default() {
+        let mut config = crate::config::Parser::new()
+            .parse_config(
+                r#"
+parameters:
+  BASE: { default: fallback }
+  VERSION: { default: "{{BASE}}", generate: "printf actual" }
+"#,
+            )
+            .unwrap();
+
+        let mut resolver = Resolver::new();
+        resolver.resolve_parameters(&mut config).unwrap();
+
+        assert_eq!(resolver.get_resolved_parameters()["VERSION"], "actual");
     }
 
     #[test]

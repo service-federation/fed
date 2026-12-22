@@ -687,6 +687,9 @@ impl Resolver {
 
         // A preview generates nothing and leaves the secrets file as it is.
         if self.preview {
+            let mut generators = config.get_effective_parameters().clone();
+            generators.retain(|name, _| !self.deferred_params.contains(name));
+            crate::parameter::generate::topological_sort(&generators)?;
             for name in &analysis.needs_generation {
                 if let Some(param) = config.get_effective_parameters_mut().get_mut(name) {
                     param.value = Some(GENERATED_ON_START.to_string());
@@ -739,7 +742,8 @@ impl Resolver {
         let own_values = crate::parameter::secret::load_existing_env(&secrets_file_path);
         let mut outdated: HashSet<String> = random.keys().cloned().collect();
         add_dependents(&effective_params, &mut outdated, |name, _| {
-            !analysis.existing_values.contains_key(name) || own_values.contains_key(name)
+            let value = analysis.existing_values.get(name);
+            value.is_none() || value == own_values.get(name)
         });
         let mut kept_values = analysis.existing_values.clone();
         kept_values.retain(|name, _| !outdated.contains(name));
@@ -1131,7 +1135,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let generated = temp_dir.path().join(crate::fed_dir::GENERATED_SECRETS_REL);
         let resolve = || {
-            let mut config = Config::default();
+            let mut config = Config {
+                env_file: vec![".env.local".to_string()],
+                ..Default::default()
+            };
             config
                 .parameters
                 .insert("DB_PASSWORD".to_string(), secret(None));
@@ -1148,14 +1155,25 @@ mod tests {
         let first = resolve();
         assert_eq!(resolve()["DB_URL"], first["DB_URL"]);
 
-        let kept: String = std::fs::read_to_string(&generated)
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("DB_PASSWORD="))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        std::fs::write(&generated, kept).unwrap();
+        let remove_password = || {
+            let kept: String = std::fs::read_to_string(&generated)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with("DB_PASSWORD="))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(&generated, kept).unwrap();
+        };
 
+        // Not while a file of the user's sets it: nobody would see it change.
+        let local = temp_dir.path().join(".env.local");
+        std::fs::write(&local, "DB_URL=mine\n").unwrap();
+        remove_password();
+        assert_eq!(resolve()["DB_URL"], "mine");
+        std::fs::remove_file(&local).unwrap();
+        assert_eq!(resolve()["DB_URL"], first["DB_URL"]);
+
+        remove_password();
         let rotated = resolve();
         assert_ne!(rotated["DB_PASSWORD"], first["DB_PASSWORD"]);
         assert_eq!(rotated["DB_URL"], format!("url:{}", rotated["DB_PASSWORD"]));
