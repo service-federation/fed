@@ -207,7 +207,7 @@ entrypoint: api
 
 Here `postgres` comes from `compose.yaml` and `api` is a new host service added in `fed.yaml`. `fed start` starts `postgres` via Compose, waits for its healthcheck, and then runs `npm run dev`.
 
-Compose stays in charge of the containers. fed runs `docker compose` for each service, keeps `depends_on` as written (including `service_healthy` and `service_completed_successfully`), and reads `.env` and `compose.override.yaml` (or `docker-compose.override.yml`) next to the file. When fed remaps ports or scopes container and volume names, it passes an in-memory override to `docker compose` on stdin — your Compose file on disk is never modified, and `docker compose up` keeps working. You need Docker Compose 2.24.4 or newer.
+Compose stays in charge of the containers. fed runs `docker compose` for each service, keeps `depends_on` as written (including `service_healthy` and `service_completed_successfully`), and reads `.env` and the override file next to it (such as `compose.override.yaml` or `docker-compose.override.yml`), as `docker compose` does. When fed remaps ports or scopes container and volume names, it passes an in-memory override to `docker compose` on stdin — your Compose file on disk is never modified, and `docker compose up` keeps working. You need Docker Compose 2.24.4 or newer.
 
 ### Ports
 
