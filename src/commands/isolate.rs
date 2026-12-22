@@ -124,15 +124,23 @@ async fn disable(
     force: bool,
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
-    // Read current isolation state. Unlike before, "already disabled" is NOT a
-    // no-op: it still clears any persisted port allocations so that disable is
-    // always a reliable way back to configured ports. (This is the escape hatch
+    // Read current isolation state. "Already disabled" still clears any
+    // persisted port allocations, unless that means stopping services, so that
+    // disable is always a reliable way back to configured ports. (This is the escape hatch
     // for projects left with stale randomized ports by older versions or the
     // deprecated `fed ports randomize`.)
     let (was_enabled, previous_isolation_id) = {
         let tracker = StateTracker::new(work_dir.to_path_buf()).await?;
         tracker.get_isolation_mode().await
     };
+
+    if !was_enabled && !force && !super::ports::running_services(work_dir).await?.is_empty() {
+        out.success(
+            "Isolation mode is not enabled, so nothing was changed. `--force` also stops the \
+             running services and clears their port allocations.\n",
+        );
+        return Ok(());
+    }
 
     super::ports::ensure_services_stopped(work_dir, force, out).await?;
 
