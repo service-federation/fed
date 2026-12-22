@@ -921,3 +921,71 @@ fn test_watch_handoff_stops_background_supervisor_and_resumes_after() {
 
     let _ = run_fed(&config_path, workdir, &["stop"]);
 }
+
+/// Wait for `service` to have a recorded PID other than `old`.
+fn wait_for_new_pid(workdir: &Path, service: &str, old: u32, timeout: Duration) -> Option<u32> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(pid) = service_pid(workdir, service)
+            && pid != old
+        {
+            return Some(pid);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
+}
+
+/// Wait until the supervisor watches the running services. A dependency that
+/// dies before that is not seen to fail, only to be absent.
+fn wait_for_attached_supervisor(workdir: &Path, timeout: Duration) {
+    let log = workdir.join(".fed/logs/supervisor.log");
+    let start = Instant::now();
+    while !fs::read_to_string(&log).is_ok_and(|log| log.contains("attached and monitoring")) {
+        assert!(start.elapsed() < timeout, "the supervisor did not attach");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A dependent restarted because of `on_failure: restart` is a new process.
+/// Its PID has to be recorded, or `fed stop` leaves it running.
+#[test]
+fn test_dependent_restarted_on_failure_is_tracked_and_stopped() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workdir = temp_dir.path();
+    let config_path = create_test_config(
+        &temp_dir,
+        r#"
+services:
+  catalog:
+    process: sleep 341
+  web:
+    process: sleep 342
+    depends_on:
+      - service: catalog
+        on_failure: restart
+"#,
+    );
+
+    let start = run_fed(&config_path, workdir, &["start", "web"]);
+    assert!(start.status.success(), "start failed: {}", combined(&start));
+    wait_for_attached_supervisor(workdir, Duration::from_secs(20));
+    let catalog = service_pid(workdir, "catalog").expect("catalog has a PID");
+    let web = service_pid(workdir, "web").expect("web has a PID");
+
+    kill9(catalog);
+    let restarted = wait_for_new_pid(workdir, "web", web, Duration::from_secs(30));
+    // Catalog stays down, so later health checks must leave web alone.
+    std::thread::sleep(Duration::from_secs(12));
+    let after_more_checks = service_pid(workdir, "web");
+
+    let stop = run_fed(&config_path, workdir, &["stop"]);
+    assert!(stop.status.success(), "stop failed: {}", combined(&stop));
+
+    let restarted = restarted.expect("the restarted web must have its PID recorded");
+    assert_eq!(after_more_checks, Some(restarted), "web was restarted again");
+    assert!(
+        wait_for_pid_dead(restarted, Duration::from_secs(5)),
+        "`fed stop` left the restarted web (PID {restarted}) running"
+    );
+}
