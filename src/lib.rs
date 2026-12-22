@@ -72,6 +72,8 @@ pub mod service;
 pub mod stack_cleanup;
 pub mod stack_registry;
 pub mod state;
+#[doc(hidden)]
+pub mod suggest;
 pub mod tui;
 pub mod watch;
 

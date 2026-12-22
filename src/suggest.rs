@@ -3,7 +3,7 @@
 /// Find the candidate closest to `input`, if it's close enough to be a
 /// plausible typo (edit distance ≤ 1/3 of the input length, minimum 2).
 /// An exact match is never returned.
-pub(crate) fn closest_match<'a, I>(input: &str, candidates: I) -> Option<&'a str>
+pub fn closest_match<'a, I>(input: &str, candidates: I) -> Option<&'a str>
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -17,7 +17,7 @@ where
 }
 
 /// Append a `Did you mean '...'?` hint to `message` when a close match exists.
-pub(crate) fn with_did_you_mean<'a, I>(message: &str, input: &str, candidates: I) -> String
+pub fn with_did_you_mean<'a, I>(message: &str, input: &str, candidates: I) -> String
 where
     I: IntoIterator<Item = &'a str>,
 {
