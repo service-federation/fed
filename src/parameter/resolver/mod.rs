@@ -825,6 +825,8 @@ impl Resolver {
                         ))
                     })?);
             }
+
+            Self::substitute_plain_fields(service, &parameters);
         }
 
         // Drop the deferred out-of-scope services from the resolved config so
