@@ -1,0 +1,4 @@
+[env]
+# Tests start hundreds of stacks in temporary directories. Without this, each of
+# them is recorded in the developer's own ~/.fed/stacks, which `fed prune` reads.
+FED_STACK_REGISTRY_DIR = { value = "target/fed-stacks", relative = true }
