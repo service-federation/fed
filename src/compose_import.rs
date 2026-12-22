@@ -329,17 +329,26 @@ pub fn file_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The override file `docker compose` reads next to `file` when it is not told
-/// which files to use.
+/// which files to use. It looks for the same ones, in this order, whichever of
+/// its own file names `file` has.
 fn override_beside(file: &Path) -> Option<PathBuf> {
-    let stem = match file.file_name()?.to_str()? {
-        "compose.yaml" | "compose.yml" => "compose",
-        "docker-compose.yaml" | "docker-compose.yml" => "docker-compose",
-        _ => return None,
-    };
-    ["yml", "yaml"]
-        .iter()
-        .map(|ext| file.with_file_name(format!("{stem}.override.{ext}")))
-        .find(|path| path.is_file())
+    let name = file.file_name()?.to_str()?;
+    let found_without_flags = matches!(
+        name,
+        "compose.yaml" | "compose.yml" | "docker-compose.yaml" | "docker-compose.yml"
+    );
+    if !found_without_flags {
+        return None;
+    }
+    [
+        "compose.override.yml",
+        "compose.override.yaml",
+        "docker-compose.override.yml",
+        "docker-compose.override.yaml",
+    ]
+    .iter()
+    .map(|name| file.with_file_name(name))
+    .find(|path| path.is_file())
 }
 
 /// The import's `environment:` as far as it is known before parameters are
@@ -851,6 +860,28 @@ mod tests {
             &mut TakenNames::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_override_is_the_one_docker_compose_would_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let beside = |file: &str| {
+            let found = override_beside(&dir.path().join(file))?;
+            Some(found.file_name()?.to_str()?.to_string())
+        };
+        // Least preferred first, so that each new file takes over.
+        for name in [
+            "docker-compose.override.yaml",
+            "docker-compose.override.yml",
+            "compose.override.yaml",
+            "compose.override.yml",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+            assert_eq!(beside("compose.yaml").as_deref(), Some(name));
+            assert_eq!(beside("docker-compose.yml").as_deref(), Some(name));
+        }
+        // Compose reads no override for a file it has to be told about.
+        assert_eq!(beside("stack.yaml"), None);
     }
 
     fn options() -> ComposeImportOptions {
