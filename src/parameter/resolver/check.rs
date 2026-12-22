@@ -61,6 +61,10 @@ impl Resolver {
             }
         }
 
+        // Generators are put in order before any of them runs, also the ones whose
+        // secret is already there.
+        crate::parameter::generate::topological_sort(parameters)?;
+
         let mut names: Vec<&str> = references.keys().copied().collect();
         names.sort_unstable();
         let mut finished = HashSet::new();
