@@ -60,6 +60,84 @@ fn cache_entry_is_fresh(
         .is_some_and(|stamped| *stamped <= now && now - *stamped < max_age_secs)
 }
 
+/// Add to `names` every parameter that is built from one of them, through its
+/// `generate` command or its `default`, for as long as `follows` says that the
+/// parameter gets its value that way.
+fn add_dependents(
+    params: &HashMap<String, crate::config::Parameter>,
+    names: &mut HashSet<String>,
+    follows: impl Fn(&str, &crate::config::Parameter) -> bool,
+) {
+    loop {
+        let found: Vec<String> = params
+            .iter()
+            .filter(|(name, param)| !names.contains(*name) && follows(name, param))
+            .filter(|(_, param)| {
+                let template = match &param.generate {
+                    Some(command) => command.clone(),
+                    None => param
+                        .default
+                        .as_ref()
+                        .map(Resolver::value_to_string)
+                        .unwrap_or_default(),
+                };
+                get_template_regex()
+                    .captures_iter(&template)
+                    .any(|cap| names.contains(cap[1].trim()))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        names.extend(found);
+    }
+}
+
+/// The values a `generate` command can refer to apart from other generators:
+/// secrets, and parameters with a value or a `default`. Ports are left out,
+/// because they are not allocated yet and can change between runs, which a
+/// stored secret would not follow.
+fn known_values(
+    params: &HashMap<String, crate::config::Parameter>,
+    existing: &HashMap<String, String>,
+    random: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut known = HashMap::new();
+    let mut templates = Vec::new();
+    for (name, param) in params {
+        if param.has_generate() || param.is_port_type() {
+            continue;
+        }
+        let set = param
+            .value
+            .as_ref()
+            .or_else(|| existing.get(name))
+            .or_else(|| random.get(name));
+        if let Some(value) = set {
+            known.insert(name.clone(), value.clone());
+        } else if let Some(default) = &param.default {
+            templates.push((name, Resolver::value_to_string(default)));
+        }
+    }
+    // A default may refer to another parameter, in any order.
+    loop {
+        let before = templates.len();
+        templates.retain(|(name, template)| {
+            match Resolver::resolve_template_static(template, &known) {
+                Ok(value) => {
+                    known.insert((*name).clone(), value);
+                    false
+                }
+                Err(_) => true,
+            }
+        });
+        if templates.len() == before {
+            return known;
+        }
+    }
+}
+
 impl Resolver {
     /// Test seam: stub the team-vault lookup with fixed values.
     #[cfg(test)]
@@ -596,54 +674,89 @@ impl Resolver {
         // fetches, so executing it here would hard-fail on a value the run
         // doesn't need. Every deferred name is provably outside the scanned
         // closure, so this can't drop a generate the target actually uses.
-        //
-        // The DAG is seeded with an EMPTY resolved map: a secret generator that
-        // references any parameter (`printf %s {{SEED}}`) fails with
-        // ParameterNotFound, exactly as before. A reference-less generator
-        // (`openssl rand -hex 32`, `uuidgen`) still generates and persists.
         let effective_params: HashMap<String, crate::config::Parameter> = config
             .get_effective_parameters()
             .iter()
             .filter(|(name, _param)| !self.deferred_params.contains(*name))
             .map(|(name, param)| (name.clone(), param.clone()))
             .collect();
-        let generate_results = crate::parameter::generate::resolve_generate_params(
-            &effective_params,
-            &analysis.existing_values,
-            &HashMap::new(),
-        )?;
 
-        let dag_generated: HashSet<String> =
-            generate_results.iter().map(|r| r.name.clone()).collect();
-
-        let mut generated: Vec<(String, String)> = generate_results
-            .into_iter()
-            .filter(|r| r.was_generated)
-            .map(|r| (r.name, r.value))
-            .collect();
-
-        // Simple secrets (no generate command) — use random alphanumeric.
+        // Simple secrets (no generate command) — use random alphanumeric. Made
+        // first, so that a generator can refer to them.
         //
         // Two kinds of name must never reach this random fallback:
         //   - deferred names: a scoped run persists nothing for a parameter it
         //     defers (its value is out of scope this run); writing a random value
         //     would be an out-of-scope side effect.
         //   - anything carrying a `generate` command: if its generator did not run
-        //     in the DAG above (it was deferred, or a dependency was), the fix is
+        //     in the DAG below (it was deferred, or a dependency was), the fix is
         //     to run that generator on a later in-scope run — never to substitute
         //     randomness. A random value here would be persisted and then kept by
         //     the next run (generate.rs preserves existing secret values),
         //     permanently poisoning the derived secret.
-        let effective = config.get_effective_parameters();
-        for name in &analysis.needs_generation {
-            if dag_generated.contains(name) || self.deferred_params.contains(name) {
-                continue;
+        let random: HashMap<String, String> = analysis
+            .needs_generation
+            .iter()
+            .filter(|name| {
+                effective_params
+                    .get(*name)
+                    .is_some_and(|p| !p.has_generate())
+            })
+            .map(|name| (name.clone(), crate::parameter::secret::generate_secret()))
+            .collect();
+
+        // A generator that refers to a secret which just got a new value is run
+        // again, unless its own value comes from the user's env_file.
+        let own_values = crate::parameter::secret::load_existing_env(&secrets_file_path);
+        let mut outdated: HashSet<String> = random.keys().cloned().collect();
+        add_dependents(&effective_params, &mut outdated, |name, _| {
+            !analysis.existing_values.contains_key(name) || own_values.contains_key(name)
+        });
+        let mut kept_values = analysis.existing_values.clone();
+        kept_values.retain(|name, _| !outdated.contains(name));
+
+        // A value built from a manual secret is worked out again on every run
+        // and never written: it has to follow the vault when the secret is
+        // rotated, and writing it would put a vault value on disk.
+        let mut from_manual: HashSet<String> = effective_params
+            .iter()
+            .filter(|(_, p)| p.is_manual_secret())
+            .map(|(name, _)| name.clone())
+            .collect();
+        add_dependents(&effective_params, &mut from_manual, |name, param| {
+            param.value.is_none()
+                && !analysis.existing_values.contains_key(name)
+                && !random.contains_key(name)
+        });
+
+        let known = known_values(&effective_params, &analysis.existing_values, &random);
+        // These came from the user or the vault, not from a generator, so a
+        // command gets them as data.
+        let as_data: HashSet<String> = known.keys().chain(&from_manual).cloned().collect();
+        let generate_results = crate::parameter::generate::resolve_with_data(
+            &effective_params,
+            &kept_values,
+            &known,
+            &as_data,
+        )?;
+
+        let mut generated: Vec<(String, String)> = Vec::new();
+        for result in generate_results.into_iter().filter(|r| r.was_generated) {
+            if !from_manual.contains(&result.name) {
+                generated.push((result.name, result.value));
+            } else if !analysis.existing_values.contains_key(&result.name)
+                && let Some(param) = config.get_effective_parameters_mut().get_mut(&result.name)
+                && param.is_secret_type()
+            {
+                param.value = Some(result.value);
             }
-            if effective.get(name).is_some_and(|p| p.has_generate()) {
-                continue;
-            }
-            generated.push((name.clone(), crate::parameter::secret::generate_secret()));
         }
+        generated.extend(
+            analysis
+                .needs_generation
+                .iter()
+                .filter_map(|name| Some((name.clone(), random.get(name)?.clone()))),
+        );
 
         // Nothing to write? We're done.
         if generated.is_empty() {
@@ -924,6 +1037,191 @@ mod tests {
         // Switching back to a branch that declares it finds the same value.
         let again = resolve(&["SESSION_KEY", "SIGNING_KEY"]);
         assert_eq!(again["SIGNING_KEY"], first["SIGNING_KEY"]);
+    }
+
+    fn secret(generate: Option<&str>) -> crate::config::Parameter {
+        crate::config::Parameter {
+            param_type: Some("secret".to_string()),
+            generate: generate.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_generator_can_refer_to_random_secrets_manual_secrets_and_defaults() {
+        use crate::config::{Config, Parameter};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join(".env"), "API_KEY=from-env-file\n").unwrap();
+        let mut config = Config::default();
+        config.env_file = vec![".env".to_string()];
+        config
+            .parameters
+            .insert("DB_PASSWORD".to_string(), secret(None));
+        let mut api_key = secret(None);
+        api_key.source = Some("manual".to_string());
+        config.parameters.insert("API_KEY".to_string(), api_key);
+        for (name, default) in [("DB_HOST", "db.internal"), ("DB_NAME", "app_{{DB_HOST}}")] {
+            config.parameters.insert(
+                name.to_string(),
+                Parameter {
+                    default: Some(default.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.parameters.insert(
+            "DB_URL".to_string(),
+            secret(Some(
+                "echo postgres://app:{{DB_PASSWORD}}@{{DB_HOST}}/{{DB_NAME}}",
+            )),
+        );
+
+        let mut resolver = Resolver::new();
+        resolver.set_work_dir(temp_dir.path());
+        resolver.resolve_parameters(&mut config).unwrap();
+
+        let resolved = resolver.get_resolved_parameters();
+        assert_eq!(
+            resolved["DB_URL"],
+            format!(
+                "postgres://app:{}@db.internal/app_db.internal",
+                resolved["DB_PASSWORD"]
+            )
+        );
+    }
+
+    /// Removing the line of a random secret is how it is rotated.
+    #[test]
+    fn a_secret_built_from_a_random_secret_follows_it() {
+        use crate::config::Config;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let generated = temp_dir.path().join(crate::fed_dir::GENERATED_SECRETS_REL);
+        let resolve = || {
+            let mut config = Config::default();
+            config
+                .parameters
+                .insert("DB_PASSWORD".to_string(), secret(None));
+            config.parameters.insert(
+                "DB_URL".to_string(),
+                secret(Some("echo url:{{DB_PASSWORD}}")),
+            );
+            let mut resolver = Resolver::new();
+            resolver.set_work_dir(temp_dir.path());
+            resolver.resolve_parameters(&mut config).unwrap();
+            resolver.get_resolved_parameters().clone()
+        };
+
+        let first = resolve();
+        assert_eq!(resolve()["DB_URL"], first["DB_URL"]);
+
+        let kept: String = std::fs::read_to_string(&generated)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("DB_PASSWORD="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&generated, kept).unwrap();
+
+        let rotated = resolve();
+        assert_ne!(rotated["DB_PASSWORD"], first["DB_PASSWORD"]);
+        assert_eq!(rotated["DB_URL"], format!("url:{}", rotated["DB_PASSWORD"]));
+    }
+
+    /// A vault value is data. Wherever the placeholder stands in the command,
+    /// it must arrive unchanged and nothing in it may run.
+    #[test]
+    fn a_vault_value_reaches_a_generator_as_text_not_as_shell() {
+        use crate::config::Config;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let marker = temp_dir.path().join("ran");
+        let value = format!("a  b$HOME'\"\\;$(touch {0})`touch {0}`*", marker.display());
+        let commands = [
+            "printf %s {{KEY}}",
+            "printf %s \"{{KEY}}\"",
+            "printf %s '{{KEY}}'",
+            "printf %s \"$(printf %s {{KEY}})\"",
+            "printf %s \"$(printf %s '{{KEY}}')\"",
+            "# the key's value\nprintf %s {{KEY}}",
+            // A generator over another one that holds the value.
+            "printf %s {{G0}}",
+        ];
+        let mut config = Config::default();
+        let mut key = secret(None);
+        key.source = Some("manual".to_string());
+        config.parameters.insert("KEY".to_string(), key);
+        for (i, command) in commands.iter().enumerate() {
+            config
+                .parameters
+                .insert(format!("G{i}"), secret(Some(command)));
+        }
+        // Non-secret generators are run again after the secrets are resolved.
+        config.parameters.insert(
+            "PLAIN".to_string(),
+            crate::config::Parameter {
+                generate: Some("printf %s {{KEY}}".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut resolver = Resolver::new();
+        resolver.set_work_dir(temp_dir.path());
+        resolver.set_test_vault_values(HashMap::from([("KEY".to_string(), value.clone())]));
+
+        resolver.resolve_parameters(&mut config).unwrap();
+
+        for (i, command) in commands.iter().enumerate() {
+            assert_eq!(
+                resolver.get_resolved_parameters()[&format!("G{i}")],
+                value,
+                "{command}"
+            );
+        }
+        assert_eq!(resolver.get_resolved_parameters()["PLAIN"], value);
+        assert!(!marker.exists(), "part of the value was run");
+    }
+
+    #[test]
+    fn a_secret_built_from_a_vault_value_follows_it_and_is_not_written() {
+        use crate::config::Config;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let resolve = |vault_value: &str| {
+            let mut config = Config::default();
+            let mut api_key = secret(None);
+            api_key.source = Some("manual".to_string());
+            config.parameters.insert("API_KEY".to_string(), api_key);
+            config.parameters.insert(
+                "AUTH_HEADER".to_string(),
+                secret(Some("echo bearer:{{API_KEY}}")),
+            );
+            config.parameters.insert(
+                "WEBHOOK".to_string(),
+                secret(Some("echo hook:{{AUTH_HEADER}}")),
+            );
+            let mut resolver = Resolver::new();
+            resolver.set_work_dir(temp_dir.path());
+            resolver.set_test_vault_values(HashMap::from([(
+                "API_KEY".to_string(),
+                vault_value.to_string(),
+            )]));
+            resolver.resolve_parameters(&mut config).unwrap();
+            resolver.get_resolved_parameters().clone()
+        };
+
+        assert_eq!(resolve("one")["WEBHOOK"], "hook:bearer:one");
+        assert_eq!(resolve("two")["WEBHOOK"], "hook:bearer:two");
+        assert!(
+            !temp_dir
+                .path()
+                .join(crate::fed_dir::GENERATED_SECRETS_REL)
+                .exists()
+        );
     }
 
     #[test]
@@ -2606,25 +2904,19 @@ mod tests {
             "a deferred generated secret must persist nothing — no random value written"
         );
 
-        // Unscoped run with SEED available: the generator runs but references
-        // another secret, which under v6.2 semantics fails with ParameterNotFound.
-        // It must surface that error, NOT silently fall back to a random value.
+        // Unscoped run with SEED available: the generator now runs. Its value
+        // comes from a manual secret, so it is still not written.
         std::fs::write(temp.path().join("seed.env"), "SEED=myseed\n").unwrap();
         let mut resolver = Resolver::new();
         resolver.set_work_dir(temp.path());
         resolver.set_offline(true);
         let mut config = make_config(true);
-        let err = resolver.resolve_parameters(&mut config).expect_err(
-            "a generatable secret referencing another secret must fail, not be randomized",
+        resolver.resolve_parameters(&mut config).unwrap();
+        assert_eq!(
+            resolver.get_resolved_parameters()["DERIVED_SECRET"],
+            "myseed"
         );
-        assert!(
-            matches!(err, Error::ParameterNotFound(ref n) if n == "SEED"),
-            "must fail with ParameterNotFound(SEED), got: {err}"
-        );
-        assert!(
-            !gen_path.exists(),
-            "no random value must be persisted for the generatable secret"
-        );
+        assert!(!gen_path.exists());
     }
 
     // ── RB-2: deferred params must skip port and `either` validation ─────
@@ -2871,44 +3163,32 @@ mod tests {
     }
 
     #[test]
-    fn secret_generator_referencing_param_fails_with_parameter_not_found() {
+    fn a_secret_generator_cannot_refer_to_a_port() {
         use crate::config::{Config, Parameter};
         use tempfile::TempDir;
 
         let temp = TempDir::new().unwrap();
-        std::fs::write(temp.path().join("seed.env"), "SEED=abc\n").unwrap();
-
         let mut resolver = Resolver::new();
         resolver.set_work_dir(temp.path());
         resolver.set_offline(true);
 
-        // DERIVED interpolates the manual secret SEED. With the empty DAG seed
-        // (v6.2 semantics) it can never see SEED's value and must fail.
         let mut config = Config::default();
-        config.env_file = vec!["seed.env".to_string()];
         config.parameters.insert(
-            "SEED".to_string(),
+            "DB_PORT".to_string(),
             Parameter {
-                param_type: Some("secret".to_string()),
-                source: Some("manual".to_string()),
+                param_type: Some("port".to_string()),
+                default: Some(5432.into()),
                 ..Default::default()
             },
         );
-        config.parameters.insert(
-            "DERIVED".to_string(),
-            Parameter {
-                param_type: Some("secret".to_string()),
-                generate: Some("printf %s {{SEED}}".to_string()),
-                ..Default::default()
-            },
-        );
+        config
+            .parameters
+            .insert("DB_URL".to_string(), secret(Some("echo {{DB_PORT}}")));
 
-        let err = resolver
-            .resolve_parameters(&mut config)
-            .expect_err("a secret generator referencing a parameter must fail (v6.2)");
+        let err = resolver.resolve_parameters(&mut config).unwrap_err();
         assert!(
-            matches!(err, Error::ParameterNotFound(ref n) if n == "SEED"),
-            "must fail with ParameterNotFound(SEED), got: {err}"
+            matches!(err, Error::ParameterNotFound(ref n) if n == "DB_PORT"),
+            "got: {err}"
         );
     }
 }
