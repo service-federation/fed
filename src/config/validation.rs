@@ -327,6 +327,15 @@ impl Config {
                 // They will be validated when external configs are loaded.
                 // Simple and structured (service: + on_failure:) deps must exist locally.
                 if !dep.is_external() && !self.services.contains_key(dep_name) {
+                    let others = self.services.keys().filter(|other| *other != name);
+                    if let Some(meant) =
+                        crate::suggest::closest_match(dep_name, others.map(String::as_str))
+                    {
+                        return Err(Error::Validation(format!(
+                            "Service '{name}' depends on non-existent service '{dep_name}'. \
+                             Did you mean '{meant}'?"
+                        )));
+                    }
                     // Build a dynamically-sized hint box
                     let hint_text =
                         format!("Did you remove '{}'? Update the depends_on list:", dep_name);
@@ -368,6 +377,18 @@ impl Config {
         for (script_name, script) in &self.scripts {
             for dep in &script.depends_on {
                 if !self.services.contains_key(dep) && !self.scripts.contains_key(dep) {
+                    let others = self.services.keys().chain(self.scripts.keys());
+                    if let Some(meant) = crate::suggest::closest_match(
+                        dep,
+                        others
+                            .filter(|other| *other != script_name)
+                            .map(String::as_str),
+                    ) {
+                        return Err(Error::Validation(format!(
+                            "Script '{script_name}' depends on non-existent service or script \
+                             '{dep}'. Did you mean '{meant}'?"
+                        )));
+                    }
                     let hint_text =
                         format!("Did you remove '{}'? Update the depends_on list:", dep);
                     let box_width = hint_text.len() + 2;

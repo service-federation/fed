@@ -2036,3 +2036,22 @@ fn an_ignored_variant_is_warned_about_once() {
     let set = fed(&["variant", "set", "nosuch"]);
     assert_eq!(set.matches("'nosuch' variant").count(), 1, "{set}");
 }
+
+#[test]
+fn a_misspelt_dependency_is_not_reported_as_a_removed_one() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "services:\n  db:\n    process: sleep 1\n  web:\n    process: sleep 1\n    depends_on: [dbb]\n",
+    )
+    .unwrap();
+
+    let output = Command::new(fed_binary())
+        .args(["-w", temp_dir.path().to_str().unwrap(), "validate"])
+        .output()
+        .expect("Failed to run fed");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Did you mean 'db'?"), "{stderr}");
+    assert!(!stderr.contains("remove this line"), "{stderr}");
+}
