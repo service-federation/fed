@@ -1886,3 +1886,45 @@ fn misspelt_services_and_tags_do_not_report_success() {
     let output = fed(&["start", "--dry-run", "@backend"]);
     assert!(output.status.success(), "{output:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn build_json_prints_only_json_on_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new().unwrap();
+    // A stand-in for docker that writes to stdout, as a real build can.
+    let docker = temp_dir.path().join("docker");
+    std::fs::write(&docker, "#!/bin/sh\necho image-built\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fed = |config: &str, args: &[&str]| {
+        std::fs::write(temp_dir.path().join("fed.yaml"), config).unwrap();
+        let output = Command::new(fed_binary())
+            .args(["-w", temp_dir.path().to_str().unwrap()])
+            .args(args)
+            .args(["--tag", "t1", "--json"])
+            .env("FED_CONTAINER_RUNTIME", &docker)
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("not JSON: {stdout}"));
+        (json, String::from_utf8(output.stderr).unwrap())
+    };
+
+    let both = "services:\n  web:\n    process: sleep 1\n    build:\n      image: web\n  catalog:\n    process: sleep 1\n    build: echo shell-built\n";
+    let (json, stderr) = fed(both, &["build"]);
+    assert_eq!(json.as_array().map(Vec::len), Some(1));
+    assert!(stderr.contains("shell-built") && stderr.contains("image-built"), "{stderr}");
+
+    let (json, _) = fed(both, &["docker", "build"]);
+    assert_eq!(json.as_array().map(Vec::len), Some(1));
+
+    let none = "services:\n  web:\n    process: sleep 1\n";
+    for command in [&["build"][..], &["docker", "build"][..]] {
+        let (json, _) = fed(none, command);
+        assert_eq!(json, serde_json::json!([]));
+    }
+}
