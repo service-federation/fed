@@ -71,7 +71,7 @@ Show
 Sleep 1s
 Type "fed isolate enable"
 Enter
-Wait+Screen /Services will use unique container names and these ports./
+Wait+Screen /This checkout now has its own ports, containers and named volumes./
 Sleep 4s
 
 Type "clear"

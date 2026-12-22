@@ -7,8 +7,9 @@ digest, and both expose Compose healthchecks.
 Fed includes the Compose file once and expands both children into its service graph.
 Starting, restarting, or stopping Redis must not recreate or remove Postgres—the
 exact shape used by applications that want to operate infrastructure independently.
-Fed-allocated ports are passed once at import scope and consumed through normal
-Compose variable interpolation.
+This Compose file takes its ports from variables, so `fed.yaml` declares the ports
+and passes them in. A file with fixed ports needs neither; see
+[`compose-worktrees`](../compose-worktrees/).
 
 ```sh
 cargo build
