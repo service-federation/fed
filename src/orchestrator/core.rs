@@ -1473,6 +1473,26 @@ impl Orchestrator {
                 .map(|()| StartHealth::Unchecked);
         }
 
+        // What the state says about a container is only worth something while
+        // Docker answers. Without it, a row from an earlier start would pass
+        // for a running service below.
+        let in_container = matches!(
+            self.config.services.get(name).map(|s| s.service_type()),
+            Some(ServiceType::Docker | ServiceType::DockerCompose)
+        );
+        if in_container
+            && self.state_tracker.read().await.get_service(name).await.is_some()
+            && !crate::docker::is_daemon_healthy().await
+            && !crate::docker::check_daemon_with_retry().await
+        {
+            return Err(Error::ServiceStartFailed(
+                name.to_string(),
+                "Docker is not reachable, so fed cannot tell whether its container is running. \
+                 Start Docker and run `fed start` again."
+                    .to_string(),
+            ));
+        }
+
         // Check if already running (deduplication) and check for cancellation
         // IMPORTANT: We check cancellation inside the lock to prevent TOCTOU race
         // where cancellation happens between check and acquiring the lock

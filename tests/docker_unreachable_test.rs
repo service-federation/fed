@@ -149,3 +149,20 @@ fn stop_keeps_containers_it_could_not_stop() {
     assert!(stop_again.status.success(), "{}", output_text(&stop_again));
     assert!(project.tracked().is_empty());
 }
+
+#[test]
+fn start_fails_when_docker_cannot_confirm_a_tracked_container() {
+    let project = Project::new(
+        "services:\n  cache:\n    compose_file: compose.yaml\n    compose_service: queue\nentrypoint: cache\n",
+    );
+    let start = project.fed(&["start"]);
+    assert!(start.status.success(), "{}", output_text(&start));
+
+    project.set_docker_down(true);
+    let again = project.fed(&["start"]);
+    let text = output_text(&again);
+
+    assert!(!again.status.success(), "{text}");
+    assert!(text.contains("Docker is not reachable"), "{text}");
+    assert_eq!(project.tracked(), ["cache"], "{text}");
+}
