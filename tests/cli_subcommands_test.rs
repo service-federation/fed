@@ -1873,8 +1873,14 @@ fn misspelt_services_and_tags_do_not_report_success() {
     for (args, expected) in [
         (vec!["start", "--dry-run", "apii"], "Did you mean 'api'?"),
         (vec!["start", "@backnd"], "Did you mean 'backend'?"),
-        (vec!["start", "--dry-run", "@nothing"], "Tags in this config: @backend"),
-        (vec!["restart", "@backnd"], "No service has the tag '@backnd'"),
+        (
+            vec!["start", "--dry-run", "@nothing"],
+            "Tags in this config: @backend",
+        ),
+        (
+            vec!["restart", "@backnd"],
+            "No service has the tag '@backnd'",
+        ),
         (vec!["stop", "@backnd"], "No service has the tag '@backnd'"),
     ] {
         let output = fed(&args);
@@ -1917,7 +1923,10 @@ fn build_json_prints_only_json_on_stdout() {
     let both = "services:\n  web:\n    process: sleep 1\n    build:\n      image: web\n  catalog:\n    process: sleep 1\n    build: echo shell-built\n";
     let (json, stderr) = fed(both, &["build"]);
     assert_eq!(json.as_array().map(Vec::len), Some(1));
-    assert!(stderr.contains("shell-built") && stderr.contains("image-built"), "{stderr}");
+    assert!(
+        stderr.contains("shell-built") && stderr.contains("image-built"),
+        "{stderr}"
+    );
 
     let (json, _) = fed(both, &["docker", "build"]);
     assert_eq!(json.as_array().map(Vec::len), Some(1));
@@ -1926,5 +1935,46 @@ fn build_json_prints_only_json_on_stdout() {
     for command in [&["build"][..], &["docker", "build"][..]] {
         let (json, _) = fed(none, command);
         assert_eq!(json, serde_json::json!([]));
+    }
+}
+
+#[test]
+fn a_missing_working_directory_is_named() {
+    let temp_dir = TempDir::new().unwrap();
+    let fed = |args: &[&str]| {
+        let output = Command::new(fed_binary())
+            .args(args)
+            .current_dir(temp_dir.path())
+            .env("HOME", temp_dir.path())
+            .env("FED_STACK_REGISTRY_DIR", temp_dir.path().join("stacks"))
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    let init = fed(&["init"]);
+    assert!(
+        init.contains("./backend and ./frontend do not exist"),
+        "{init}"
+    );
+
+    for service in ["process: sleep 1", "process: sleep 1\n    install: echo"] {
+        std::fs::write(
+            temp_dir.path().join("fed.yaml"),
+            format!(
+                "services:\n  web:\n    {service}\n    cwd: ./nope\n\
+                 scripts:\n  check:\n    cwd: ./nope\n    script: echo\nentrypoint: web\n"
+            ),
+        )
+        .unwrap();
+        for args in [["start"], ["check"]] {
+            let text = fed(&args);
+            assert!(text.contains("nope' does not exist"), "{args:?}: {text}");
+        }
     }
 }

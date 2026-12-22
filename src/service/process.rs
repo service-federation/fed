@@ -570,6 +570,14 @@ impl ServiceManager for ProcessService {
         // Note: Install command is handled by orchestrator.run_install_if_needed()
         // before calling start(). Don't duplicate that logic here.
 
+        if let Some(cwd) = &self.config.cwd {
+            let dir = std::path::Path::new(&self.base.read().work_dir).join(cwd);
+            if let Some(problem) = crate::fsutil::missing_working_dir(&dir) {
+                self.base.write().set_status(Status::Failing);
+                return Err(Error::ServiceStartFailed(self.name.clone(), problem));
+            }
+        }
+
         #[cfg(unix)]
         if self.hosted && !self.foreground {
             return self.start_hosted().await;

@@ -124,6 +124,9 @@ impl GradleService {
                 cmd.arg(task);
             }
         }
+        if let Some(problem) = crate::fsutil::missing_working_dir(Path::new(&work_dir)) {
+            return Err(Error::ServiceStartFailed(base.name.clone(), problem));
+        }
         cmd.current_dir(&work_dir)
             .envs(&base.environment)
             // Markers for the recursion check in main.rs.

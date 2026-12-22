@@ -223,6 +223,18 @@ pub fn run_init(output: &Path, force: bool, out: &dyn UserOutput) -> anyhow::Res
         "  1. Edit {} to match your services",
         output.display()
     ));
+    let dir = output.parent().unwrap_or(Path::new(""));
+    let missing: Vec<&str> = ["./backend", "./frontend"]
+        .into_iter()
+        .filter(|cwd| !dir.join(cwd).is_dir())
+        .collect();
+    if !missing.is_empty() {
+        out.status(&format!(
+            "     It is an example: {} {} not exist here, so `fed start` fails as written.",
+            missing.join(" and "),
+            if missing.len() == 1 { "does" } else { "do" }
+        ));
+    }
     out.status("  2. Run: fed start");
 
     Ok(())
