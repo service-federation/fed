@@ -56,6 +56,8 @@ async fn enable(
     };
     let config = parser.load_config(&resolved_config)?;
     config.validate()?;
+    let has_compose_import =
+        !config.compose.is_empty() || config.services.values().any(|s| s.compose_imported);
 
     // Generate the isolation ID up front and apply it BEFORE initialize so the
     // randomized ports persist into this isolation scope — not the shared scope
@@ -92,18 +94,25 @@ async fn enable(
 
     out.status("\nIsolation mode enabled.");
     out.status(&format!("Isolation ID: {}", isolation_id));
-    out.status("\nAllocated ports:");
+    if !ports.is_empty() {
+        out.status("\nAllocated ports:");
 
-    let mut sorted: Vec<_> = ports.iter().collect();
-    sorted.sort_by_key(|(_, port)| *port);
-    for (param, port) in &sorted {
-        out.status(&format!("  {:>5}  {}", port, param));
+        let mut sorted: Vec<_> = ports.iter().collect();
+        sorted.sort_by_key(|(_, port)| *port);
+        for (param, port) in &sorted {
+            out.status(&format!("  {:>5}  {}", port, param));
+        }
     }
     out.blank();
-    out.status("This checkout now has its own ports, containers and named volumes. That includes");
-    out.status("containers and volumes with a fixed name in a Compose file. Other checkouts keep");
-    out.status("theirs. External volumes and folders outside the checkout are still shared.");
-    out.status("Use `fed isolate disable` to return to defaults.\n");
+    if has_compose_import {
+        out.status("This checkout now has its own ports, containers, and named volumes");
+        out.status("(including fixed Compose names); other checkouts are untouched.");
+    } else {
+        out.status("This checkout now has its own ports, containers, and named volumes;");
+        out.status("other checkouts are untouched.");
+    }
+    out.status("External volumes and bind mounts outside this checkout stay shared.");
+    out.status("Run `fed start`, or `fed isolate disable` to return to defaults.\n");
 
     Ok(())
 }
@@ -273,14 +282,18 @@ async fn rotate(
 
     out.status("\nIsolation rotated.");
     out.status(&format!("New isolation ID: {}", isolation_id));
-    out.status("\nNew port allocations:");
+    if !ports.is_empty() {
+        out.status("\nNew port allocations:");
 
-    let mut sorted: Vec<_> = ports.iter().collect();
-    sorted.sort_by_key(|(_, port)| *port);
-    for (param, port) in &sorted {
-        out.status(&format!("  {:>5}  {}", port, param));
+        let mut sorted: Vec<_> = ports.iter().collect();
+        sorted.sort_by_key(|(_, port)| *port);
+        for (param, port) in &sorted {
+            out.status(&format!("  {:>5}  {}", port, param));
+        }
     }
     out.blank();
+    out.status("The next `fed start` begins with empty volumes. The previous ones are kept;");
+    out.status("`fed prune` can remove them.");
     out.status("Use `fed isolate status` to view current allocations.\n");
 
     Ok(())
