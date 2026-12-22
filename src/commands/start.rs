@@ -247,11 +247,11 @@ pub async fn run_start(
     }
 
     // Set up Ctrl+C handler during startup to allow aborting
-    let startup_abort = Arc::new(AtomicBool::new(false));
-    let startup_abort_clone = startup_abort.clone();
+    let startup_abort = orchestrator.startup_interrupt();
+    let interrupt = startup_abort.clone();
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
-        startup_abort_clone.store(true, Ordering::SeqCst);
+        interrupt.cancel();
     });
 
     // Full startup plan: dependencies first, then targets, deduplicated,
@@ -312,11 +312,8 @@ pub async fn run_start(
 
     for group in &groups {
         // Check if user aborted during startup
-        if startup_abort.load(Ordering::SeqCst) {
-            out.status("\n\nStartup aborted. Cleaning up...");
-            orchestrator.cleanup_failed_start().await;
-            out.status("Cleanup complete");
-            return Ok(None);
+        if startup_abort.is_cancelled() {
+            return abort_start(orchestrator, out).await;
         }
 
         let group: Vec<&String> = group.iter().filter(|s| !started.contains(*s)).collect();
@@ -383,6 +380,11 @@ pub async fn run_start(
         };
 
         if let Err(e) = result {
+            // Ctrl+C also reaches install hooks and other children, so
+            // their errors are the interruption too.
+            if startup_abort.is_cancelled() {
+                return abort_start(orchestrator, out).await;
+            }
             orchestrator.cleanup_failed_start().await;
 
             // Unknown service: build one rich error (did-you-mean + service
@@ -397,11 +399,8 @@ pub async fn run_start(
         }
     }
 
-    if startup_abort.load(Ordering::SeqCst) {
-        out.status("\n\nStartup aborted. Cleaning up...");
-        orchestrator.cleanup_failed_start().await;
-        out.status("Cleanup complete");
-        return Ok(None);
+    if startup_abort.is_cancelled() {
+        return abort_start(orchestrator, out).await;
     }
 
     // The unconditional success line is reserved for fully healthy starts.
@@ -1151,6 +1150,17 @@ fn fmt_duration(d: std::time::Duration) -> String {
     } else {
         format!("{}m{:02}s", d.as_secs() / 60, d.as_secs() % 60)
     }
+}
+
+/// Stop what this run started and report the interruption as SIGINT does.
+async fn abort_start(
+    orchestrator: &Orchestrator,
+    out: &dyn UserOutput,
+) -> anyhow::Result<Option<i32>> {
+    out.status("\n\nStartup aborted. Cleaning up...");
+    orchestrator.cleanup_failed_start().await;
+    out.status("Cleanup complete");
+    Ok(Some(130))
 }
 
 /// Start one service and print a single outcome line for it.

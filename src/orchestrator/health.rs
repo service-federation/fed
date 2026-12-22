@@ -474,7 +474,9 @@ impl<'a> HealthCheckRunner<'a> {
             ));
 
             // Respond to Ctrl-C promptly instead of waiting for timeout
-            if self.orchestrator.cancellation_token.is_cancelled() {
+            if self.orchestrator.cancellation_token.is_cancelled()
+                || self.orchestrator.startup_interrupted.is_cancelled()
+            {
                 tracing::debug!("Healthcheck wait for '{}' cancelled", name);
                 return Err(Error::Cancelled(name.to_string()));
             }
@@ -610,8 +612,14 @@ impl<'a> HealthCheckRunner<'a> {
                 return Ok(StartHealth::TimedOut { timeout });
             }
 
-            // Poll the healthcheck
-            match checker.check().await {
+            // Poll the healthcheck. A slow check or a long interval must not
+            // delay Ctrl-C; the next turn of the loop returns.
+            let interrupted = &self.orchestrator.startup_interrupted;
+            let checked = tokio::select! {
+                checked = checker.check() => checked,
+                () = interrupted.cancelled() => continue,
+            };
+            match checked {
                 Ok(true) => {
                     // The healthcheck endpoint responding does not prove OUR process
                     // is serving it: a leftover process on the same port answers too
@@ -685,7 +693,10 @@ impl<'a> HealthCheckRunner<'a> {
                 }
             }
 
-            tokio::time::sleep(check_interval).await;
+            tokio::select! {
+                () = tokio::time::sleep(check_interval) => {}
+                () = interrupted.cancelled() => {}
+            }
         }
     }
 }
