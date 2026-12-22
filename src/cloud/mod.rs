@@ -1065,11 +1065,22 @@ fn classify_send_error(url: &str, e: &reqwest::Error) -> VaultFailure {
 
 type VaultResult = std::result::Result<HashMap<String, String>, VaultFailure>;
 
+/// The server answers for at most this many names in one request.
+const NAMES_PER_REQUEST: usize = 100;
+
 async fn fetch_values_inner(
     creds: &Credentials,
     link: &CloudLink,
     names: &[String],
 ) -> VaultResult {
+    let mut values = HashMap::new();
+    for batch in names.chunks(NAMES_PER_REQUEST) {
+        values.extend(fetch_value_batch(creds, link, batch).await?);
+    }
+    Ok(values)
+}
+
+async fn fetch_value_batch(creds: &Credentials, link: &CloudLink, names: &[String]) -> VaultResult {
     let mut url = api_url(
         &creds.url,
         &format!(
@@ -1498,6 +1509,46 @@ mod tests {
                 Err(VaultFailure::Failed(_))
             ));
         }
+    }
+
+    /// The server reads only the first 100 names of a request.
+    #[tokio::test]
+    async fn vault_fetch_asks_for_more_than_100_names_in_batches() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let creds = creds_at(format!("http://{}", listener.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for mut stream in listener.incoming().map_while(|s| s.ok()) {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() > 2 {
+                    header.clear();
+                }
+                let target = request.split_whitespace().nth(1).unwrap();
+                let url = reqwest::Url::parse(&format!("http://stub{target}")).unwrap();
+                let (_, names) = url.query_pairs().next().unwrap();
+                let values: HashMap<&str, &str> =
+                    names.split(',').take(100).map(|n| (n, "v")).collect();
+                let body = serde_json::json!({ "values": values }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let link = CloudLink {
+            org: "acme".into(),
+            project: "web".into(),
+            secret_cache: crate::orchestrator::SecretCacheMode::Memory,
+        };
+        let names: Vec<String> = (0..205).map(|i| format!("KEY_{i}")).collect();
+
+        let values = fetch_values_inner(&creds, &link, &names).await.unwrap();
+
+        assert_eq!(values.len(), 205);
     }
 
     /// A vault request answered with 426 Upgrade Required must tell the user
