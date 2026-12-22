@@ -7,15 +7,16 @@ use std::time::SystemTime;
 ///
 /// Prevents path traversal attacks by:
 /// - Rejecting empty names
-/// - Rejecting names with path separators (/ or \)
+/// - Rejecting names with backslashes
 /// - Rejecting names starting with dots (., ..)
+/// - Writing the `/` of a namespaced service (`infra/db`) as `%2F`
 /// - Replacing remaining special characters with underscores
 fn sanitize_service_name_for_path(service_name: &str) -> Result<String> {
     if service_name.is_empty() {
         return Err(Error::Config("Service name cannot be empty".to_string()));
     }
 
-    if service_name.contains('/') || service_name.contains('\\') {
+    if service_name.contains('\\') {
         return Err(Error::Config(format!(
             "Service name '{}' contains path separators",
             service_name
@@ -29,15 +30,20 @@ fn sanitize_service_name_for_path(service_name: &str) -> Result<String> {
         )));
     }
 
-    let sanitized: String = service_name
-        .chars()
-        .map(|c| match c {
-            c if c.is_alphanumeric() || c == '-' || c == '_' => c,
-            _ => '_',
+    // No sanitized part contains `%`, so `infra/db` and `infra_db` stay apart.
+    let sanitized: Vec<String> = service_name
+        .split('/')
+        .map(|part| {
+            part.chars()
+                .map(|c| match c {
+                    c if c.is_alphanumeric() || c == '-' || c == '_' => c,
+                    _ => '_',
+                })
+                .collect()
         })
         .collect();
 
-    Ok(sanitized)
+    Ok(sanitized.join("%2F"))
 }
 
 /// Sanitize an isolation id for safe filesystem usage. Same rules as service names.
@@ -316,6 +322,19 @@ mod tests {
 
         a.clear_all_installed().unwrap();
         assert!(!a.is_installed("api").unwrap());
+    }
+
+    #[test]
+    fn a_namespaced_service_has_a_marker_of_its_own() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ctx = shared(&temp_dir);
+
+        ctx.mark_installed("infra/api").unwrap();
+        assert!(ctx.is_installed("infra/api").unwrap());
+        assert!(!ctx.is_installed("infra_api").unwrap());
+        ctx.clear_installed("infra/api").unwrap();
+        assert!(!ctx.is_installed("infra/api").unwrap());
+        ctx.clear_all_installed().unwrap();
     }
 
     #[test]
