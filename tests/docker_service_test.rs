@@ -441,26 +441,34 @@ async fn test_docker_service_orphan_cleanup() {
     require_docker!();
     let _docker_guard = DOCKER_TEST_LOCK.lock().await;
 
-    let container_name = "fed-test-orphan";
-    // A crashed or interrupted previous run leaves this container behind, and
-    // `docker run --name` then fails at setup — clean up front like the other
-    // tests in this file.
-    cleanup_container(container_name).await;
+    // Learn the name fed gives this container, then take the name with a
+    // container fed did not start.
+    let mut service = create_test_service("test-orphan", "nginx:alpine");
+    service.start().await.expect("Start should succeed");
+    let container_name = resolve_container_name("test-orphan").await;
+    service.stop().await.expect("Stop should succeed");
+    cleanup_container(&container_name).await;
 
-    // Create an orphaned container manually
     let output = tokio::process::Command::new("docker")
-        .args(["run", "-d", "--name", container_name, "nginx:alpine"])
+        .args(["run", "-d", "--name", &container_name, "nginx:alpine"])
         .output()
         .await
         .expect("create orphan");
-
     assert!(output.status.success(), "Should create orphan container");
+    let orphan = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-    // Now try to start our service with same name (should cleanup orphan)
     let mut service = create_test_service("test-orphan", "nginx:alpine");
-
     let result = service.start().await;
+    if result.is_err() {
+        cleanup_container(&orphan).await;
+    }
     assert!(result.is_ok(), "Should handle orphan by removing it");
+    let left = tokio::process::Command::new("docker")
+        .args(["inspect", &orphan])
+        .output()
+        .await
+        .expect("inspect orphan");
+    assert!(!left.status.success(), "The orphan should be gone");
 
     // Cleanup
     service.stop().await.ok();
