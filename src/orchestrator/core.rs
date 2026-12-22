@@ -22,6 +22,8 @@ pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default timeout for service stop operations (30 seconds)
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a stop may take beyond the service's grace period.
+const STOP_AFTER_GRACE_MARGIN: Duration = Duration::from_secs(10);
 
 /// How long a start that lost the registration race waits for the winning
 /// attempt to resolve. Generous, because the winner may be running install/
@@ -2058,9 +2060,21 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// How long stopping a service may take. Its own `grace_period` must be
+    /// able to run out, with time left for the kill that follows it.
+    fn stop_timeout_for(&self, name: &str) -> Duration {
+        self.config
+            .services
+            .get(name)
+            .map_or(self.stop_timeout, |service| {
+                self.stop_timeout
+                    .max(service.get_grace_period() + STOP_AFTER_GRACE_MARGIN)
+            })
+    }
+
     /// Stop a service with timeout support.
     async fn stop_service_with_timeout(&self, name: &str) -> Result<()> {
-        let timeout = self.stop_timeout;
+        let timeout = self.stop_timeout_for(name);
 
         match tokio::time::timeout(timeout, self.stop_service(name)).await {
             Ok(result) => result,
@@ -2789,7 +2803,7 @@ impl Orchestrator {
                     // guard already handled the row; leave state alone.
                     continue;
                 }
-                let stop_result = tokio::time::timeout(self.stop_timeout, async {
+                let stop_result = tokio::time::timeout(self.stop_timeout_for(name), async {
                     let mut manager = manager_arc.lock().await;
                     manager.stop().await
                 })
