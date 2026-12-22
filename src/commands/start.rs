@@ -201,6 +201,11 @@ pub async fn run_start(
     for note in saved_variant_notes(config, &all_services) {
         out.status(&note);
     }
+    for resolution in orchestrator.get_port_resolutions() {
+        if let Some(note) = moved_port_note(resolution) {
+            out.status(&note);
+        }
+    }
     out.blank();
 
     // Pre-pull Docker images in parallel before starting services
@@ -1327,6 +1332,30 @@ fn restart_command(name: &str, variant_flags: &[String]) -> String {
     command
 }
 
+/// Says that a port is not the one in the config, because that one is taken.
+/// Whatever still connects to the old number reaches the other program.
+fn moved_port_note(resolution: &fed::parameter::PortResolution) -> Option<String> {
+    let PortResolutionReason::ConflictAutoResolved {
+        default_port,
+        conflict_process,
+        ..
+    } = &resolution.reason
+    else {
+        return None;
+    };
+    if *default_port == resolution.resolved_port {
+        return None;
+    }
+    let user = match conflict_process {
+        Some(name) => format!(" by '{name}'"),
+        None => String::new(),
+    };
+    Some(format!(
+        "Port {default_port} is in use{user}, so {} is {}",
+        resolution.param_name, resolution.resolved_port
+    ))
+}
+
 /// One line for each of `services` whose variant comes from
 /// `.fed/variants.yaml` or from an earlier `fed start --variant`. Unlike this
 /// run's `--variant` or `default_variant`, those are out of sight when someone
@@ -2443,6 +2472,25 @@ services:
         // seven bits.
         assert_eq!(exit_code_for(ExitStatus::from_raw(3 << 8)), 3);
         assert_eq!(exit_code_for(ExitStatus::from_raw(15)), 143);
+    }
+
+    #[test]
+    fn a_moved_port_is_mentioned() {
+        let mut resolution = fed::parameter::PortResolution {
+            param_name: "DB_PORT".to_string(),
+            resolved_port: 41195,
+            reason: PortResolutionReason::ConflictAutoResolved {
+                default_port: 5432,
+                conflict_pid: Some(1),
+                conflict_process: Some("postgres".to_string()),
+            },
+        };
+        assert_eq!(
+            moved_port_note(&resolution).unwrap(),
+            "Port 5432 is in use by 'postgres', so DB_PORT is 41195"
+        );
+        resolution.reason = PortResolutionReason::Random;
+        assert_eq!(moved_port_note(&resolution), None);
     }
 
     #[test]
