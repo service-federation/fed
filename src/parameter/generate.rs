@@ -147,6 +147,9 @@ fn run_command(
 /// Replace the placeholders named in `as_data` with shell variables, and return
 /// the values to set for them. A value then reaches the command as it is,
 /// quotes and `$` included, and the shell never runs any of it.
+///
+/// A value that means nothing to the shell is still pasted, so that it also
+/// arrives where the shell expands no variables, such as below `<<'EOF'`.
 fn use_variables(
     command: &str,
     resolved: &HashMap<String, String>,
@@ -159,7 +162,9 @@ fn use_variables(
         let name = captures[1].trim();
         let (Some(placeholder), Some(value)) = (
             captures.get(0),
-            resolved.get(name).filter(|_| as_data.contains(name)),
+            resolved
+                .get(name)
+                .filter(|value| as_data.contains(name) && !is_plain_text(value)),
         ) else {
             continue;
         };
@@ -175,6 +180,15 @@ fn use_variables(
     }
     template.push_str(&command[copied..]);
     (template, variables)
+}
+
+/// Whether a value reads the same to the shell in any position. Fed's own random
+/// secrets always do.
+fn is_plain_text(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c))
 }
 
 /// The quote that is open at the end of a piece of shell text, if any. `$( )`
@@ -307,6 +321,18 @@ mod tests {
             generate: Some(cmd.to_string()),
             ..Default::default()
         }
+    }
+
+    /// The shell expands nothing below `<<'EOF'`, so a variable would arrive as
+    /// its own name there.
+    #[test]
+    fn a_plain_value_is_pasted_so_that_a_quoted_heredoc_gets_it() {
+        let resolved = HashMap::from([("KEY".to_string(), "abc123".to_string())]);
+        let as_data = HashSet::from(["KEY".to_string()]);
+
+        let value = run_command("cat <<'EOF'\nkey={{KEY}}\nEOF\n", &resolved, &as_data).unwrap();
+
+        assert_eq!(value, "key=abc123");
     }
 
     // ── Topological Sort ────────────────────────────────────
