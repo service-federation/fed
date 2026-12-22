@@ -119,3 +119,71 @@ async fn isolation_changes_require_stopping_failing_and_stopping_services() {
         }
     }
 }
+
+/// Nobody is going to type into a pipe, so a question on one must not wait.
+#[test]
+fn isolation_does_not_wait_on_a_pipe_nobody_answers() {
+    use std::io::{Read, Write};
+    use std::process::Command;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("fed.yaml"),
+        "services:\n  worker:\n    process: exec sleep 300\nentrypoint: worker\n",
+    )
+    .unwrap();
+    let fed = |args: &[&str], non_interactive: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fed"));
+        command
+            .args(args)
+            .current_dir(temp.path())
+            .env("HOME", temp.path())
+            .env("FED_STACK_REGISTRY_DIR", temp.path().join("stacks"))
+            .env_remove("FED_NON_INTERACTIVE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if non_interactive {
+            command.env("FED_NON_INTERACTIVE", "1");
+        }
+        command.spawn().unwrap()
+    };
+    // Runs with stdin held open, and `answer` written to it.
+    let run = |args: &[&str], non_interactive: bool, answer: &str| {
+        let mut child = fed(args, non_interactive);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(answer.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("fed {args:?} waited for an answer");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut text = String::new();
+        let status = child.wait().unwrap();
+        child.stdout.unwrap().read_to_string(&mut text).unwrap();
+        child.stderr.unwrap().read_to_string(&mut text).unwrap();
+        (status.success(), text)
+    };
+
+    let (started, text) = run(&["start"], true, "");
+    assert!(started, "{text}");
+
+    let (disabled, text) = run(&["isolate", "disable"], false, "");
+    assert!(disabled && text.contains("nothing was changed"), "{text}");
+
+    for (non_interactive, answer) in [(false, ""), (true, "y\n")] {
+        let (enabled, text) = run(&["isolate", "enable"], non_interactive, answer);
+        assert!(!enabled && text.contains("--force"), "{text}");
+    }
+
+    // A script that pipes the answer in keeps working.
+    let (enabled, text) = run(&["isolate", "enable"], false, "y\n");
+    assert!(enabled, "{text}");
+
+    let (stopped, text) = run(&["stop"], true, "");
+    assert!(stopped, "{text}");
+}
