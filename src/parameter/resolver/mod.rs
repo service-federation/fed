@@ -68,6 +68,23 @@ pub fn compute_project_id(work_dir: &Path, isolation_id: Option<&str>) -> String
     id
 }
 
+/// Whether `name` takes its value from a templated default that has not been
+/// resolved yet.
+fn awaits_template(
+    declared: &HashMap<String, crate::config::Parameter>,
+    resolved: &HashMap<String, String>,
+    name: &str,
+) -> bool {
+    declared.get(name).is_some_and(|param| {
+        param.value.is_none()
+            && !param.is_port_type()
+            && param.default.as_ref().is_some_and(|default| {
+                Resolver::value_to_string(default).contains("{{")
+                    && resolved.get(name).is_some_and(|value| value.contains("{{"))
+            })
+    })
+}
+
 /// Resolver handles parameter resolution and template substitution.
 ///
 /// The resolver is responsible for:
@@ -482,44 +499,82 @@ impl Resolver {
             }
         }
 
-        // Multiple passes: resolve templates in parameter default values
-        const MAX_PASSES: usize = 10;
-        let mut pass_count = 0;
-        for _ in 0..MAX_PASSES {
-            pass_count += 1;
-            let mut any_resolved = false;
+        // Resolve non-secret `generate` parameters (recompute every start).
+        // Secret generate params were already handled in resolve_secrets.
+        // A deferred generate references an out-of-scope missing manual secret
+        // (directly or transitively); executing it would fail on a value this
+        // run never fetches — and running an unrelated generate in a scoped run
+        // is wasteful anyway. Skip them; unscoped runs defer nothing.
+        let mut pending_generate: HashMap<String, crate::config::Parameter> = effective_params
+            .iter()
+            .filter(|(name, p)| {
+                p.has_generate() && !p.is_secret_type() && !self.deferred_params.contains(*name)
+            })
+            .map(|(name, p)| (name.clone(), p.clone()))
+            .collect();
 
-            for (name, param) in &effective_params {
-                // Deferred params are left untouched everywhere (see the first
-                // pass): their template references an out-of-scope secret and
-                // could only ever partially resolve into a value nothing uses.
-                if self.deferred_params.contains(name) {
-                    continue;
-                }
-                // Explicit and .env values take precedence over defaults.
-                // Ports were already resolved by the allocator above as well;
-                // re-resolving a default would overwrite the selected value.
-                if param.value.is_some() || param.is_port_type() {
-                    continue;
-                }
-                if let Some(default_value) = param.default.as_ref() {
-                    let default_str = Self::value_to_string(default_value);
-                    if default_str.contains("{{")
-                        && let Ok(resolved_default) =
-                            self.resolve_template(&default_str, &parameters)
-                        && resolved_default != default_str
-                    {
-                        parameters.insert(name.clone(), resolved_default.clone());
-                        self.resolved_parameters
-                            .insert(name.clone(), resolved_default);
-                        any_resolved = true;
+        // A default may refer to a generated value and a generator to a
+        // default, so take turns until neither can make progress.
+        const MAX_PASSES: usize = 10;
+        let mut pass_count;
+        loop {
+            // Multiple passes: resolve templates in parameter default values
+            pass_count = 0;
+            for _ in 0..MAX_PASSES {
+                pass_count += 1;
+                let mut any_resolved = false;
+
+                for (name, param) in &effective_params {
+                    // Deferred params are left untouched everywhere (see the first
+                    // pass): their template references an out-of-scope secret and
+                    // could only ever partially resolve into a value nothing uses.
+                    if self.deferred_params.contains(name) {
+                        continue;
+                    }
+                    // Explicit and .env values take precedence over defaults.
+                    // Ports were already resolved by the allocator above as well;
+                    // re-resolving a default would overwrite the selected value.
+                    if param.value.is_some() || param.is_port_type() {
+                        continue;
+                    }
+                    if let Some(default_value) = param.default.as_ref() {
+                        let default_str = Self::value_to_string(default_value);
+                        if default_str.contains("{{")
+                            && let Ok(resolved_default) =
+                                self.resolve_template(&default_str, &parameters)
+                            && resolved_default != default_str
+                        {
+                            parameters.insert(name.clone(), resolved_default.clone());
+                            self.resolved_parameters
+                                .insert(name.clone(), resolved_default);
+                            any_resolved = true;
+                        }
                     }
                 }
+
+                if !any_resolved {
+                    break;
+                }
             }
 
-            if !any_resolved {
+            // Run the generators whose inputs are all there.
+            let ready: HashMap<String, crate::config::Parameter> = pending_generate
+                .iter()
+                .filter(|(_, p)| {
+                    p.generate_dependencies().iter().all(|input| {
+                        !pending_generate.contains_key(input)
+                            && !awaits_template(&effective_params, &parameters, input)
+                    })
+                })
+                .map(|(name, p)| (name.clone(), p.clone()))
+                .collect();
+            if ready.is_empty() {
                 break;
             }
+            for name in ready.keys() {
+                pending_generate.remove(name);
+            }
+            self.run_generators(&ready, &mut parameters)?;
         }
 
         // Check for unresolved templates (circular references or missing parameters)
@@ -561,34 +616,9 @@ impl Resolver {
             }
         }
 
-        // Resolve non-secret `generate` parameters (recompute every start).
-        // Secret generate params were already handled in resolve_secrets.
-        // A deferred generate references an out-of-scope missing manual secret
-        // (directly or transitively); executing it would fail on a value this
-        // run never fetches — and running an unrelated generate in a scoped run
-        // is wasteful anyway. Skip them; unscoped runs defer nothing.
-        let non_secret_generate: HashMap<String, crate::config::Parameter> = effective_params
-            .iter()
-            .filter(|(name, p)| {
-                p.has_generate() && !p.is_secret_type() && !self.deferred_params.contains(*name)
-            })
-            .map(|(name, p)| (name.clone(), p.clone()))
-            .collect();
-
-        if !non_secret_generate.is_empty() {
-            let generate_results = super::generate::resolve_with_data(
-                &non_secret_generate,
-                &HashMap::new(),        // Non-secrets have no persisted values.
-                &parameters,            // Already-resolved params (ports, secrets, defaults).
-                &self.sensitive_params, // Never read by the shell as a command.
-                self.work_dir.as_deref(),
-            )?;
-            for result in generate_results {
-                if result.was_generated {
-                    parameters.insert(result.name.clone(), result.value.clone());
-                    self.resolved_parameters.insert(result.name, result.value);
-                }
-            }
+        // Whatever is left depends on itself, which this reports.
+        if !pending_generate.is_empty() {
+            self.run_generators(&pending_generate, &mut parameters)?;
         }
 
         // Validate 'either' constraints
@@ -617,6 +647,27 @@ impl Resolver {
             }
         }
 
+        Ok(())
+    }
+
+    fn run_generators(
+        &mut self,
+        generators: &HashMap<String, crate::config::Parameter>,
+        parameters: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        let generate_results = super::generate::resolve_with_data(
+            generators,
+            &HashMap::new(),        // Non-secrets have no persisted values.
+            parameters,             // Already-resolved params (ports, secrets, defaults).
+            &self.sensitive_params, // Never read by the shell as a command.
+            self.work_dir.as_deref(),
+        )?;
+        for result in generate_results {
+            if result.was_generated {
+                parameters.insert(result.name.clone(), result.value.clone());
+                self.resolved_parameters.insert(result.name, result.value);
+            }
+        }
         Ok(())
     }
 
@@ -1367,5 +1418,48 @@ mod tests {
 
         let resolved = resolver.get_resolved_parameters();
         assert_eq!(resolved.get("ENV").unwrap(), "staging");
+    }
+
+    #[test]
+    fn defaults_and_generators_can_refer_to_each_other() {
+        let mut config = crate::config::Parser::new()
+            .parse_config(
+                r#"
+parameters:
+  BRANCH: { generate: "echo main" }
+  DB_NAME: { default: "app_{{BRANCH}}" }
+  DB_UPPER: { generate: "echo {{DB_NAME}} | tr a-z A-Z" }
+  LABEL: { default: "{{DB_UPPER}}!" }
+"#,
+            )
+            .unwrap();
+
+        let mut resolver = Resolver::new();
+        resolver.resolve_parameters(&mut config).unwrap();
+
+        let values = resolver.get_resolved_parameters();
+        assert_eq!(values["DB_NAME"], "app_main");
+        assert_eq!(values["DB_UPPER"], "APP_MAIN");
+        assert_eq!(values["LABEL"], "APP_MAIN!");
+    }
+
+    #[test]
+    fn a_cycle_between_a_default_and_a_generator_is_an_error() {
+        let mut config = crate::config::Parser::new()
+            .parse_config(
+                r#"
+parameters:
+  A: { generate: "echo {{B}}" }
+  B: { default: "{{A}}" }
+"#,
+            )
+            .unwrap();
+
+        let error = Resolver::new()
+            .resolve_parameters(&mut config)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("'B'"), "{error}");
     }
 }
