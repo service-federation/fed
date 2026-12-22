@@ -529,6 +529,9 @@ pub(super) async fn record_restarted(
 
 /// Restart a single service with backoff delay.
 ///
+/// `consecutive_failures` is 0 for a service that did not fail itself, but
+/// depends on one that did.
+///
 /// # Returns
 /// `true` if restart was successful
 async fn restart_single_service(
@@ -592,6 +595,11 @@ async fn restart_single_service(
         // Stop
         if let Err(e) = manager.stop().await {
             tracing::error!("Failed to stop service '{}': {}", name, e);
+            // Starting would replace the container by force. That is right for
+            // one that failed, not for a dependent that still runs.
+            if consecutive_failures == 0 {
+                return false;
+            }
         }
 
         // Brief delay to ensure clean shutdown
@@ -772,8 +780,16 @@ async fn execute_health_check_cycle(
     // Batch update health status with single lock acquisition
     let failure_counts = {
         let mut tracker = state_tracker.write().await;
+        // No restart is tried while the circuit breaker is open, so these checks
+        // must not use up `max_retries`.
+        let mut failures = Vec::new();
+        for name in &unhealthy_names {
+            if !tracker.is_circuit_breaker_open(name).await {
+                failures.push(name.clone());
+            }
+        }
         tracker
-            .batch_health_update(recovered, unhealthy_names.clone())
+            .batch_health_update(recovered, failures)
             .await
             .unwrap_or_default()
     };
@@ -2278,5 +2294,52 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2100)).await;
         cycle(false).await;
         assert_eq!(cycle(true).await, 2);
+    }
+
+    /// Runs on when it is told to stop.
+    struct StubbornManager(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl ServiceManager for StubbornManager {
+        async fn start(&mut self) -> Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<()> {
+            Err(Error::Process("still there".into()))
+        }
+        async fn kill(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self) -> Result<bool> {
+            Ok(true)
+        }
+        fn status(&self) -> Status {
+            Status::Running
+        }
+        fn name(&self) -> &str {
+            "worker"
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Starting a Docker service removes the container that has its name.
+    #[tokio::test]
+    async fn a_dependent_that_cannot_be_stopped_is_not_replaced() {
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager: ServiceEntry = Arc::new(Mutex::new(
+            Box::new(StubbornManager(starts.clone())) as Box<dyn ServiceManager>
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(RwLock::new(restart_tracker(dir.path()).await));
+        let token = CancellationToken::new();
+
+        assert!(!restart_single_service("worker", &manager, 0, &tracker, &token).await);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        // A service that failed itself is started again regardless.
+        assert!(restart_single_service("worker", &manager, 1, &tracker, &token).await);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 }

@@ -857,75 +857,41 @@ impl Orchestrator {
                 continue;
             };
 
-            let start_result = {
-                let mut manager = manager_arc.lock().await;
-                manager.start().await
+            let state_tracker = Arc::clone(&self.state_tracker);
+            let service_name = service_name.to_string();
+            let cooldown = state_tracker
+                .read()
+                .await
+                .get_circuit_breaker_remaining(service_id)
+                .await?;
+            let Some(seconds) = cooldown else {
+                Self::restart_stale_service(&state_tracker, &service_name, &manager_arc).await;
+                continue;
             };
 
-            match start_result {
-                Ok(_) => {
-                    tracing::info!(
-                        "Supervisor attach: restarted '{}' after discovering it crashed while unsupervised",
-                        service_name
-                    );
-
-                    // LOCK ORDER: state_tracker before service mutex (see
-                    // monitoring.rs's lock_order.rs note).
-                    let mut tracker = self.state_tracker.write().await;
-                    if let Err(e) = tracker
-                        .batch_health_update(Vec::new(), vec![service_name.to_string()])
-                        .await
-                    {
-                        tracing::warn!(
-                            "Supervisor attach: failed to count the failure of '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
-                    if let Err(e) = tracker.record_restart(service_name).await {
-                        tracing::warn!(
-                            "Supervisor attach: failed to record restart for '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
-                    // `record_restart` only appends to `restart_history`
-                    // (the circuit-breaker's own accounting) — it does not
-                    // touch the separate `services.restart_count` column
-                    // that `fed status`/`debug state --json` display and
-                    // that the ordinary monitoring-loop restart path
-                    // (`batch_increment_restart_counts`, `monitoring.rs`)
-                    // increments after every crash-restart. Without this, a
-                    // service discovered-and-restarted here (as opposed to
-                    // one that crashes again later under this same
-                    // supervisor's regular health checks) would silently
-                    // under-report its restart count.
-                    if let Err(e) = tracker
-                        .batch_increment_restart_counts(vec![service_name.to_string()])
-                        .await
-                    {
-                        tracing::warn!(
-                            "Supervisor attach: failed to increment restart_count for '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
-                    let manager = manager_arc.lock().await;
-                    super::monitoring::record_restarted(
-                        service_name,
-                        manager.as_ref(),
-                        &mut tracker,
-                    )
-                    .await;
+            // Its circuit breaker opened under an earlier supervisor. The
+            // monitoring loop does not look at a service with nothing running,
+            // so the restart after the cooldown happens here.
+            tracing::warn!(
+                "Supervisor attach: circuit breaker of '{}' is open, {}s left",
+                service_name,
+                seconds
+            );
+            let cancelled = self.cancellation_token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancelled.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(seconds.max(0) as u64 + 1)) => {}
                 }
-                Err(e) => {
-                    tracing::error!(
-                        "Supervisor attach: failed to restart '{}': {}",
-                        service_name,
-                        e
-                    );
+                if state_tracker
+                    .read()
+                    .await
+                    .is_desired_running(&service_name)
+                    .await
+                {
+                    Self::restart_stale_service(&state_tracker, &service_name, &manager_arc).await;
                 }
-            }
+            });
         }
 
         self.state_tracker.write().await.save().await?;
@@ -946,6 +912,80 @@ impl Orchestrator {
         self.start_monitoring_for_supervisor().await;
 
         Ok(())
+    }
+
+    /// Start a service that a supervisor finds dead when it takes over, and
+    /// count it as a restart after a crash.
+    async fn restart_stale_service(
+        state_tracker: &tokio::sync::RwLock<StateTracker>,
+        service_name: &str,
+        manager_arc: &tokio::sync::Mutex<Box<dyn ServiceManager>>,
+    ) {
+        let start_result = {
+            let mut manager = manager_arc.lock().await;
+            manager.start().await
+        };
+
+        match start_result {
+            Ok(_) => {
+                tracing::info!(
+                    "Supervisor attach: restarted '{}' after discovering it crashed while unsupervised",
+                    service_name
+                );
+
+                // LOCK ORDER: state_tracker before service mutex (see
+                // monitoring.rs's lock_order.rs note).
+                let mut tracker = state_tracker.write().await;
+                if let Err(e) = tracker
+                    .batch_health_update(Vec::new(), vec![service_name.to_string()])
+                    .await
+                {
+                    tracing::warn!(
+                        "Supervisor attach: failed to count the failure of '{}': {}",
+                        service_name,
+                        e
+                    );
+                }
+                if let Err(e) = tracker.record_restart(service_name).await {
+                    tracing::warn!(
+                        "Supervisor attach: failed to record restart for '{}': {}",
+                        service_name,
+                        e
+                    );
+                }
+                // `record_restart` only appends to `restart_history`
+                // (the circuit-breaker's own accounting) — it does not
+                // touch the separate `services.restart_count` column
+                // that `fed status`/`debug state --json` display and
+                // that the ordinary monitoring-loop restart path
+                // (`batch_increment_restart_counts`, `monitoring.rs`)
+                // increments after every crash-restart. Without this, a
+                // service discovered-and-restarted here (as opposed to
+                // one that crashes again later under this same
+                // supervisor's regular health checks) would silently
+                // under-report its restart count.
+                if let Err(e) = tracker
+                    .batch_increment_restart_counts(vec![service_name.to_string()])
+                    .await
+                {
+                    tracing::warn!(
+                        "Supervisor attach: failed to increment restart_count for '{}': {}",
+                        service_name,
+                        e
+                    );
+                }
+                let manager = manager_arc.lock().await;
+                super::monitoring::record_restarted(service_name, manager.as_ref(), &mut tracker)
+                    .await;
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Supervisor attach: failed to restart '{}': {}",
+                    service_name,
+                    e
+                );
+            }
+        }
     }
 
     /// Initialization path for `fed start --dry-run`.
