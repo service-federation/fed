@@ -165,6 +165,36 @@ fn an_unreadable_link_file_is_named_and_left_alone() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
 }
 
+/// `fed isolate enable` resolves the parameters too, so it has to follow the
+/// link's cache policy rather than delete the cache as memory mode would.
+#[test]
+fn isolate_keeps_the_vault_cache_that_the_link_asks_for() {
+    let tmp = linked_checkout();
+    std::fs::write(
+        tmp.path().join("fed.yaml"),
+        "parameters:\n  API_KEY: { type: secret, source: manual }\n\
+         services:\n  web: { process: sleep 1 }\nentrypoint: web\n",
+    )
+    .unwrap();
+
+    let output = Command::new(fed_binary())
+        .args(["--offline", "isolate", "enable"])
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("FED_STACK_REGISTRY_DIR", tmp.path().join("stacks"))
+        .env("FED_NON_INTERACTIVE", "1")
+        .env_remove("FED_TOKEN")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(cache(&tmp).contains("API_KEY=old"));
+}
+
 /// link rejects malformed targets.
 #[test]
 fn test_link_rejects_bad_target() {
