@@ -61,6 +61,15 @@ struct OwnVolume {
     fixed_name: Option<String>,
 }
 
+impl OwnVolume {
+    /// Whether `mounts`, which is [`Service::volumes`], uses it.
+    fn is_in(&self, mounts: &[String]) -> bool {
+        mounts
+            .iter()
+            .any(|mount| mount.split(':').next() == Some(&self.name))
+    }
+}
+
 /// A volume under the name Compose uses for it when fed does not rename it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposeVolume {
@@ -103,6 +112,8 @@ pub struct ComposePlan {
     /// The service builds an image under a fixed tag no other service pulls.
     /// Two checkouts would otherwise run each other's build.
     has_private_image_tag: bool,
+    /// The project name plain `docker compose` would use.
+    project: String,
     volumes: Vec<OwnVolume>,
     /// Networks with an explicit, non-external name.
     named_networks: Vec<String>,
@@ -206,14 +217,22 @@ impl ComposePlan {
         (!yaml.is_empty()).then_some(yaml)
     }
 
+    /// The volumes in `mounts` that Compose names after the project, as their
+    /// key and the name plain `docker compose` gives them.
+    pub fn volumes_named_after_project(&self, mounts: &[String]) -> Vec<(&str, String)> {
+        self.volumes
+            .iter()
+            .filter(|volume| volume.fixed_name.is_none() && volume.is_in(mounts))
+            .map(|volume| {
+                let name = format!("{}_{}", self.project, volume.key);
+                (volume.key.as_str(), name)
+            })
+            .collect()
+    }
+
     /// The project's volumes under the names they have without the override.
     /// `mounts` is [`Service::volumes`].
     pub fn compose_volumes(&self, project: &str, mounts: &[String]) -> Vec<ComposeVolume> {
-        let mounted = |name: &str| {
-            mounts
-                .iter()
-                .any(|mount| mount.split(':').next() == Some(name))
-        };
         self.volumes
             .iter()
             .map(|volume| ComposeVolume {
@@ -222,7 +241,7 @@ impl ComposePlan {
                     .fixed_name
                     .clone()
                     .unwrap_or_else(|| format!("{project}_{}", volume.key)),
-                shared: volume.fixed_name.is_some() && mounted(&volume.name),
+                shared: volume.fixed_name.is_some() && volume.is_in(mounts),
             })
             .collect()
     }
@@ -547,6 +566,7 @@ fn add_services(
                 .filter(|key| own_resources(model, "networks").any(|(own, _)| own == key))
                 .collect(),
             has_private_image_tag: image.is_some() && builds(value) && !image_pulled_elsewhere,
+            project: project.to_string(),
             volumes: volumes.clone(),
             named_networks: named_networks.clone(),
         };

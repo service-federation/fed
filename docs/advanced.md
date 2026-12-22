@@ -245,11 +245,25 @@ When extending a Compose container, `ports:` replaces the file's published ports
 
 ### Second checkouts and test runs
 
-After `fed isolate enable`, a worktree gets its own ports, containers, volumes, and networks — even when the Compose file hardcodes `container_name:` or a volume or network `name:`. Your primary checkout keeps the original names and ports from the file, and `fed clean` in an isolated worktree removes only that worktree's fed-managed volumes (leaving the primary checkout's Compose volumes untouched).
+After `fed isolate enable`, a worktree gets its own ports, containers, volumes, and networks — even when the Compose file hardcodes `container_name:` or a volume or network `name:`. Containers in it can still reach each other by `container_name:`. Your primary checkout keeps the ports, `container_name:`, and volume and network `name:` values from the file, and `fed clean` in an isolated worktree removes only that worktree's fed-managed volumes (leaving the primary checkout's Compose volumes untouched).
 
 Two things stay shared across checkouts: resources marked `external: true`, and bind mounts pointing outside the checkout. Relative bind mounts already resolve inside each worktree.
 
 A script with `isolated: true` gets throwaway containers and empty volumes in the same way, and removes them when it finishes (including on failure or Ctrl+C). Your development database is not touched.
+
+### Data from `docker compose up`
+
+fed runs Compose under a project name of its own, and ignores the file's top-level `name:`. A volume or network without a `name:` of its own is therefore not the one that plain `docker compose` uses. If you ran `docker compose up` before, its data is in a volume such as `shop_redisdata`, while fed starts with an empty one. `fed start` says so when it is about to create that empty volume, and leaves the old one as it is.
+
+To use the old data, give the volume that name in the Compose file, and run `fed restart` if the service already runs:
+
+```yaml
+volumes:
+  redisdata:
+    name: shop_redisdata   # see `docker volume ls`
+```
+
+`docker compose up` then uses the same volume, and isolated worktrees still get their own. Every checkout that is not isolated uses the named one.
 
 ### Import options
 
