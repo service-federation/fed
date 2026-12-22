@@ -851,7 +851,7 @@ impl ServiceManager for ProcessService {
                         if hosted {
                             killpg(pgid, None).is_ok()
                         } else {
-                            signal::kill(pid, None).is_ok()
+                            crate::error::process_runs(pid)
                         }
                     };
                     // Poll for process exit using configured grace period
@@ -1610,6 +1610,31 @@ mod tests {
 
         assert!(!service.health().await.unwrap());
         assert_eq!(service.status(), Status::Failing);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn detached_stop_does_not_wait_for_a_zombie() {
+        use std::os::unix::process::CommandExt;
+
+        // The test never collects the child, like PID 1 in a container that has
+        // no init process.
+        let child = TestChild(
+            std::process::Command::new("sleep")
+                .arg("300")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut service = file_mode_service("sleep 300", HashMap::new(), temp_dir.path());
+        service.set_pid(child.0.id());
+        service.base.write().set_status(Status::Running);
+
+        let started = Instant::now();
+        service.stop().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        wait_for_proc_state(child.0.id(), 'Z').await;
     }
 
     #[tokio::test]

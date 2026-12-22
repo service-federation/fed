@@ -346,6 +346,21 @@ impl Error {
     }
 }
 
+/// Whether `pid` still runs.
+///
+/// A process that has exited keeps its PID until its parent collects it, and in
+/// a container without an init process nobody ever does. `kill(pid, 0)` succeeds
+/// for such a zombie, so on Linux its state is read as well.
+#[cfg(unix)]
+pub fn process_runs(pid: nix::unistd::Pid) -> bool {
+    if nix::sys::signal::kill(pid, None).is_err() {
+        return false;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let state = status.lines().find_map(|line| line.strip_prefix("State:"));
+    !state.is_some_and(|state| state.trim_start().starts_with(['Z', 'X']))
+}
+
 /// Validates and converts a u32 PID to nix::unistd::Pid safely.
 /// Returns Err for PID 0 (process group), PID 1 (init), or values > i32::MAX.
 pub fn validate_pid(pid: u32, service_name: &str) -> Result<nix::unistd::Pid> {
