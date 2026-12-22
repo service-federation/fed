@@ -319,7 +319,7 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
             wt.path.display()
         );
     }
-    let mut needs_force = !force && check_clean(&wt.path, name).await?;
+    let mut fed_files = !force && check_clean(&wt.path, name).await?;
 
     // Stop running services if any
     if let Some(count) = count_running_services(&wt.path).await
@@ -343,7 +343,7 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
             tracing::warn!("Failed to stop services in worktree: {}", e);
         }
         // A service may have written files while it shut down.
-        needs_force = !force && check_clean(&wt.path, name).await?;
+        fed_files = !force && check_clean(&wt.path, name).await?;
     }
 
     // Remove the worktree
@@ -352,10 +352,18 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
         .to_str()
         .context("Worktree path contains non-UTF-8 characters")?;
     let mut args = vec!["worktree", "remove"];
-    if force || needs_force {
+    if force {
         args.push("--force");
     }
     args.push(wt_path_str);
+
+    // Not `--force` for fed's own files: git would then also delete an edit made
+    // since the check above.
+    let ignored = if fed_files {
+        Some(IgnoredFedDir::new(&wt.path)?)
+    } else {
+        None
+    };
 
     let mut command = Command::new("git");
     command.args(&args).current_dir(&main_wt);
@@ -365,6 +373,9 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
         .context("Failed to run git worktree remove")?;
 
     if !output.status.success() {
+        if let Some(ignored) = ignored {
+            ignored.restore();
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         if msg.contains("contains modified or untracked files") {
@@ -384,10 +395,40 @@ fn uncommitted_changes(name: &str) -> anyhow::Error {
     )
 }
 
+/// Makes git ignore everything in a worktree's `.fed/`, `.gitignore` included.
+struct IgnoredFedDir {
+    gitignore: PathBuf,
+    previous: Option<Vec<u8>>,
+}
+
+impl IgnoredFedDir {
+    fn new(worktree: &Path) -> anyhow::Result<Self> {
+        let gitignore = worktree.join(".fed").join(".gitignore");
+        let previous = std::fs::read(&gitignore).ok();
+        std::fs::write(&gitignore, "*\n")
+            .with_context(|| format!("Failed to write {}", gitignore.display()))?;
+        Ok(Self {
+            gitignore,
+            previous,
+        })
+    }
+
+    /// Put things back as they were when the worktree stays.
+    fn restore(self) {
+        let restored = match &self.previous {
+            Some(content) => std::fs::write(&self.gitignore, content),
+            None => std::fs::remove_file(&self.gitignore),
+        };
+        if let Err(e) = restored {
+            tracing::warn!("Failed to restore {}: {}", self.gitignore.display(), e);
+        }
+    }
+}
+
 /// Fail where `git worktree remove` would refuse the files in a worktree.
 ///
-/// fed's own untracked files in `.fed/` do not count. A repository that does
-/// not ignore them needs `--force` for the removal, which `true` asks for.
+/// fed's own untracked files in `.fed/` do not count. `true` means that there
+/// are some, and that git has to be told to ignore them.
 async fn check_clean(worktree: &Path, name: &str) -> anyhow::Result<bool> {
     // Git removes the record of a directory that is already gone.
     if !worktree.exists() {
@@ -408,6 +449,15 @@ async fn check_clean(worktree: &Path, name: &str) -> anyhow::Result<bool> {
     }
 
     let index = git_output(worktree, &["ls-files", "--stage", "-z"]).await?;
+    // With `.fed/.gitignore` committed, a file it lets through is the user's to
+    // commit, not fed's.
+    if only_fed_files
+        && index
+            .split('\0')
+            .any(|entry| entry.ends_with("\t.fed/.gitignore"))
+    {
+        return Err(uncommitted_changes(name));
+    }
     let has_submodule = index
         .split('\0')
         .filter(|entry| entry.starts_with("160000 "))

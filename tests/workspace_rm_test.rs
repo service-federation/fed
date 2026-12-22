@@ -1,6 +1,7 @@
 //! `fed ws rm` must not lose a worktree's state unless it removes the worktree.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -131,4 +132,45 @@ fn locked_worktree_keeps_its_state() {
 
     assert!(!refused.status.success());
     assert!(worktree.join(".fed/notes").exists());
+}
+
+/// git has the last look at the worktree, also when fed's own files are in it.
+#[test]
+fn an_edit_during_the_removal_is_not_lost() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, worktree) = repository_with_worktree(temp.path());
+    fs::create_dir(worktree.join(".fed")).unwrap();
+    fs::write(worktree.join(".fed/.gitignore"), "*\n!.gitignore\n").unwrap();
+    // Edits a file at the moment fed asks git to remove the worktree.
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = 'worktree remove' ]; then echo late > '{}'; fi\n\
+             PATH='{path}' exec git \"$@\"\n",
+            worktree.join("app.txt").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let refused = Command::new(env!("CARGO_BIN_EXE_fed"))
+        .args(["ws", "rm", "feat"])
+        .current_dir(&repo)
+        .env("HOME", temp.path())
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.txt")).unwrap(),
+        "late\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join(".fed/.gitignore")).unwrap(),
+        "*\n!.gitignore\n"
+    );
 }
