@@ -308,9 +308,9 @@ impl VariantSelection {
             match resolve_pin(name, service, pinned) {
                 Ok(variant) => return Ok((variant, VariantSource::SessionPin)),
                 // The variant was removed from fed.yaml after it was remembered.
-                Err(e) => tracing::warn!(
+                Err(e) => warn_once(format!(
                     "{e} Ignoring the variant an earlier `fed start --variant` remembered for '{name}'. Forget it with `fed variant unset {name}`."
-                ),
+                )),
             }
         }
 
@@ -322,9 +322,9 @@ impl VariantSelection {
             match resolve_pin(name, service, pinned) {
                 Ok(variant) => return Ok((variant, VariantSource::FilePin)),
                 // The variant was removed from fed.yaml after it was saved.
-                Err(e) => tracing::warn!(
+                Err(e) => warn_once(format!(
                     "{e} Ignoring its pin in {VARIANTS_FILE_REL}. Remove it with `fed variant unset {name}`."
-                ),
+                )),
             }
         }
 
@@ -484,9 +484,9 @@ pub fn resolve_variants(
         if selection.cli_pin.contains_key(name) {
             return Err(Error::Validation(problem));
         }
-        tracing::warn!(
+        warn_once(format!(
             "{problem} Ignoring its pin in {VARIANTS_FILE_REL}. Remove it with `fed variant unset {name}`."
-        );
+        ));
     }
 
     // A preference-list name no service offers is deliberately not an error:
@@ -500,10 +500,9 @@ pub fn resolve_variants(
         .collect();
     for want in selection.preferred_names() {
         if !known.contains(want) {
-            tracing::warn!(
-                "No service in this config has a '{}' variant — preference ignored here.",
-                want
-            );
+            warn_once(format!(
+                "No service in this config has a '{want}' variant — preference ignored here."
+            ));
         }
     }
 
@@ -535,10 +534,9 @@ pub fn resolve_variants(
         if !is_active(&merged, active_profiles)
             && matches!(source, VariantSource::CliPin | VariantSource::CliPrefer)
         {
-            tracing::warn!(
-                "Variant selected for service '{}', but it is excluded by the active profiles and will not start.",
-                name
-            );
+            warn_once(format!(
+                "Variant selected for service '{name}', but it is excluded by the active profiles and will not start."
+            ));
         }
 
         config.services.insert(name, merged);
@@ -548,6 +546,19 @@ pub fn resolve_variants(
     // including dependencies and scalar fields supplied by the variant.
     config.validate()?;
     Ok(())
+}
+
+/// One command resolves variants more than once, and each warning is only
+/// useful once.
+fn warn_once(message: String) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.insert(message.clone()) {
+        tracing::warn!("{message}");
+    }
 }
 
 /// Whether `service` survives the active profile filter — the same
