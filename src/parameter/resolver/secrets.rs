@@ -894,6 +894,39 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_secret_left_in_the_generated_file_is_ignored() {
+        use crate::config::{Config, Parameter};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let resolve = |names: &[&str]| {
+            let mut config = Config::default();
+            for name in names {
+                config.parameters.insert(
+                    name.to_string(),
+                    Parameter {
+                        param_type: Some("secret".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut resolver = Resolver::new();
+            resolver.set_work_dir(temp_dir.path());
+            resolver.resolve_parameters(&mut config).unwrap();
+            resolver.get_resolved_parameters().clone()
+        };
+
+        let first = resolve(&["SESSION_KEY", "SIGNING_KEY"]);
+        let without = resolve(&["SESSION_KEY"]);
+        assert_eq!(without["SESSION_KEY"], first["SESSION_KEY"]);
+        assert!(!without.contains_key("SIGNING_KEY"));
+
+        // Switching back to a branch that declares it finds the same value.
+        let again = resolve(&["SESSION_KEY", "SIGNING_KEY"]);
+        assert_eq!(again["SIGNING_KEY"], first["SIGNING_KEY"]);
+    }
+
+    #[test]
     fn generated_secret_defaults_to_fed_dir() {
         use crate::config::{Config, Parameter};
         use tempfile::TempDir;
