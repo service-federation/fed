@@ -1497,7 +1497,13 @@ impl Orchestrator {
             Some(ServiceType::Docker | ServiceType::DockerCompose)
         );
         if in_container
-            && self.state_tracker.read().await.get_service(name).await.is_some()
+            && self
+                .state_tracker
+                .read()
+                .await
+                .get_service(name)
+                .await
+                .is_some()
             && !crate::docker::is_daemon_healthy().await
             && !crate::docker::check_daemon_with_retry().await
         {
@@ -1606,115 +1612,123 @@ impl Orchestrator {
         attempt_owns_service.store(true, Ordering::SeqCst);
         self.record_owned(name);
 
-        // All ? from here to commit() are safe — the guard cleans up on drop.
+        // A failure from here to commit() undoes the registration. The guard's
+        // drop covers a start that is cancelled.
+        let started: Result<()> = async {
+            self.run_install_if_needed(name)
+                .instrument(tracing::info_span!("install_if_needed"))
+                .await?;
 
-        self.run_install_if_needed(name)
-            .instrument(tracing::info_span!("install_if_needed"))
-            .await?;
+            // Run migrate after install (deps are already healthy at this point)
+            self.run_migrate_if_needed(name)
+                .instrument(tracing::info_span!("migrate_if_needed"))
+                .await?;
 
-        // Run migrate after install (deps are already healthy at this point)
-        self.run_migrate_if_needed(name)
-            .instrument(tracing::info_span!("migrate_if_needed"))
-            .await?;
-
-        if self.cancellation_token.is_cancelled() || self.startup_interrupted.is_cancelled() {
-            return Err(Error::Cancelled(name.to_string()));
-        }
-
-        // Refuse to start if something foreign already answers the healthcheck —
-        // once our process is up we could never tell the two apart.
-        super::health::HealthCheckRunner::new(self)
-            .preflight_foreign_listener(name)
-            .instrument(tracing::info_span!("preflight_foreign_listener"))
-            .await?;
-
-        // Start the service — hold manager lock for cancellation check + start
-        async {
-            let mut manager = manager_arc.lock().await;
-            if self.cancellation_token.is_cancelled() {
+            if self.cancellation_token.is_cancelled() || self.startup_interrupted.is_cancelled() {
                 return Err(Error::Cancelled(name.to_string()));
             }
-            manager.start().await
-        }
-        .instrument(tracing::info_span!("spawn_service"))
-        .await?;
 
-        // Update state to running and save atomically
-        // IMPORTANT: Hold write lock across all updates AND save to prevent race conditions
-        // when multiple services start concurrently
-        async {
-            let mut tracker = self.state_tracker.write().await;
+            // Refuse to start if something foreign already answers the healthcheck —
+            // once our process is up we could never tell the two apart.
+            super::health::HealthCheckRunner::new(self)
+                .preflight_foreign_listener(name)
+                .instrument(tracing::info_span!("preflight_foreign_listener"))
+                .await?;
 
-            // Store PID if available (for process services)
-            // Store container ID if available (for docker services)
-            //
-            // Written BEFORE the status flips to Running: each update
-            // commits its own SQLite transaction, so a concurrent `fed`
-            // process polling the row (`await_concurrent_start`) may observe
-            // any prefix of this block. Running is the signal that the start
-            // is committed — it must be the last thing an observer can see,
-            // never a state where the PID/ports are still missing or a
-            // later write in this block can still fail.
-            {
-                let manager = manager_arc.lock().await;
-                if let Some(pid) = manager.get_pid() {
-                    tracker.update_service_pid(name, pid).await?;
+            // Start the service — hold manager lock for cancellation check + start
+            async {
+                let mut manager = manager_arc.lock().await;
+                if self.cancellation_token.is_cancelled() {
+                    return Err(Error::Cancelled(name.to_string()));
                 }
-                if let Some(process_group_id) = manager.get_process_group_id() {
-                    tracker
-                        .update_service_process_group_id(name, process_group_id)
-                        .await?;
-                }
-                if let Some(container_id) = manager.get_container_id() {
-                    tracker
-                        .update_service_container_id(name, container_id)
-                        .await?;
-                }
-                if let (Some(host_pid), Some(attach_socket)) =
-                    (manager.get_host_pid(), manager.attach_socket())
-                {
-                    tracker
-                        .update_service_host(name, host_pid, attach_socket)
-                        .await?;
-                }
-                // Store port mappings if available (for docker services)
-                let port_mappings = manager.get_port_mappings().await;
-                if !port_mappings.is_empty() {
-                    tracker
-                        .update_service_port_mappings(name, port_mappings)
-                        .await?;
-                }
+                manager.start().await
             }
+            .instrument(tracing::info_span!("spawn_service"))
+            .await?;
 
-            // Defensive belt-and-suspenders: `register_service`'s INSERT
-            // already writes `desired_state = Running` for a brand-new row
-            // (see `ServiceState::new`'s default), so this is not
-            // load-bearing for the common case — but it's cheap and keeps
-            // intent explicit at every place a service is confirmed started.
-            //
-            // `Foreground` is neither running-by-intent nor stopped: a
-            // supervisor must neither restart nor stop such a service.
-            let desired = if self.foreground.as_deref() == Some(name) {
-                DesiredState::Foreground
-            } else {
-                DesiredState::Running
-            };
-            tracker.set_desired_state(name, desired).await?;
+            // Update state to running and save atomically
+            // IMPORTANT: Hold write lock across all updates AND save to prevent race conditions
+            // when multiple services start concurrently
+            async {
+                let mut tracker = self.state_tracker.write().await;
 
-            // A Compose service with a healthcheck is healthy by now, and a
-            // one-shot one has finished.
-            let status = match manager_arc.lock().await.status() {
-                status @ (Status::Completed | Status::Healthy) => status,
-                _ => Status::Running,
-            };
-            tracker.update_service_status(name, status).await?;
+                // Store PID if available (for process services)
+                // Store container ID if available (for docker services)
+                //
+                // Written BEFORE the status flips to Running: each update
+                // commits its own SQLite transaction, so a concurrent `fed`
+                // process polling the row (`await_concurrent_start`) may observe
+                // any prefix of this block. Running is the signal that the start
+                // is committed — it must be the last thing an observer can see,
+                // never a state where the PID/ports are still missing or a
+                // later write in this block can still fail.
+                {
+                    let manager = manager_arc.lock().await;
+                    if let Some(pid) = manager.get_pid() {
+                        tracker.update_service_pid(name, pid).await?;
+                    }
+                    if let Some(process_group_id) = manager.get_process_group_id() {
+                        tracker
+                            .update_service_process_group_id(name, process_group_id)
+                            .await?;
+                    }
+                    if let Some(container_id) = manager.get_container_id() {
+                        tracker
+                            .update_service_container_id(name, container_id)
+                            .await?;
+                    }
+                    if let (Some(host_pid), Some(attach_socket)) =
+                        (manager.get_host_pid(), manager.attach_socket())
+                    {
+                        tracker
+                            .update_service_host(name, host_pid, attach_socket)
+                            .await?;
+                    }
+                    // Store port mappings if available (for docker services)
+                    let port_mappings = manager.get_port_mappings().await;
+                    if !port_mappings.is_empty() {
+                        tracker
+                            .update_service_port_mappings(name, port_mappings)
+                            .await?;
+                    }
+                }
 
-            // Save while holding the write lock to ensure atomicity
-            tracker.save().await?;
-            Result::<()>::Ok(())
+                // Defensive belt-and-suspenders: `register_service`'s INSERT
+                // already writes `desired_state = Running` for a brand-new row
+                // (see `ServiceState::new`'s default), so this is not
+                // load-bearing for the common case — but it's cheap and keeps
+                // intent explicit at every place a service is confirmed started.
+                //
+                // `Foreground` is neither running-by-intent nor stopped: a
+                // supervisor must neither restart nor stop such a service.
+                let desired = if self.foreground.as_deref() == Some(name) {
+                    DesiredState::Foreground
+                } else {
+                    DesiredState::Running
+                };
+                tracker.set_desired_state(name, desired).await?;
+
+                // A Compose service with a healthcheck is healthy by now, and a
+                // one-shot one has finished.
+                let status = match manager_arc.lock().await.status() {
+                    status @ (Status::Completed | Status::Healthy) => status,
+                    _ => Status::Running,
+                };
+                tracker.update_service_status(name, status).await?;
+
+                // Save while holding the write lock to ensure atomicity
+                tracker.save().await?;
+                Result::<()>::Ok(())
+            }
+            .instrument(tracing::info_span!("update_state"))
+            .await?;
+            Ok(())
         }
-        .instrument(tracing::info_span!("update_state"))
-        .await?;
+        .await;
+        if let Err(error) = started {
+            registration.abandon().await;
+            return Err(error);
+        }
 
         // Service is Running in DB — commit the guard so Drop won't unregister.
         registration.commit();

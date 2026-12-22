@@ -83,6 +83,27 @@ impl ServiceRegistration {
         Ok(registration)
     }
 
+    /// Undo the registration after a failed start, and wait until it is undone.
+    ///
+    /// Drop can only spawn that work, which a command that is about to exit
+    /// may never run. The row left behind reads as a start still in progress.
+    pub async fn abandon(mut self) {
+        self.committed = true;
+        if let Err(e) = self
+            .state_tracker
+            .write()
+            .await
+            .unregister_service(&self.service_name)
+            .await
+        {
+            tracing::warn!(
+                "Failed to unregister '{}' after its start failed: {}",
+                self.service_name,
+                e
+            );
+        }
+    }
+
     /// Mark the registration as successful — Drop will no longer unregister.
     ///
     /// Call this after the service has been started and its state updated to
