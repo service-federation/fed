@@ -584,9 +584,9 @@ impl<'a> ServiceLifecycleCommands<'a> {
         let compose_owned = service_config.compose_imported && self.isolation_id.is_none();
         let has_volumes = !service_config.volumes.is_empty() && !compose_owned;
 
-        // If no clean command and no volumes, nothing to do
+        // Nothing to run or remove, but `install:` must run again.
         if !has_clean_cmd && !has_volumes {
-            return Ok(());
+            return self.markers().clear_installed(service_name);
         }
 
         // Collected rather than returned early — see the doc comment.

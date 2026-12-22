@@ -163,9 +163,7 @@ async fn reset_workspace(
     // start" operation, so clear all install markers in the workspace.
     // (migrate has no marker in fed 6.0 — it re-runs on every start — so
     // there's nothing to clear.)
-    let work_dir = orchestrator.work_dir();
-    let markers = fed::markers::LifecycleMarkers::new(work_dir.to_path_buf(), None);
-    if let Err(e) = markers.clear_all_installed() {
+    if let Err(e) = orchestrator.clear_install_markers() {
         out.warning(&format!(
             "Warning: Failed to clear all install markers: {}",
             e

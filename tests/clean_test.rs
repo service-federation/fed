@@ -849,3 +849,58 @@ services:
         String::from_utf8_lossy(&clean_output.stderr)
     );
 }
+
+/// `install:` runs again after `fed clean`, whether or not the service has a
+/// `clean:` command or volumes, and also under `fed isolate enable`.
+#[test]
+fn test_clean_makes_install_run_again() {
+    let config_content = r#"
+services:
+  web:
+    install: echo installed >> installs.txt
+    process: sleep 349
+entrypoint: web
+"#;
+
+    for isolated in [false, true] {
+        for clean in [&["clean"][..], &["clean", "web"]] {
+            let (temp_dir, config_path) = create_clean_test_config(config_content);
+            let workdir = temp_dir.path().to_path_buf();
+            let home = tempfile::tempdir().unwrap();
+            let fed = |args: &[&str]| {
+                let output = Command::new(fed_binary())
+                    .arg("-c")
+                    .arg(&config_path)
+                    .arg("-w")
+                    .arg(&workdir)
+                    .args(args)
+                    .env("HOME", home.path())
+                    .env("FED_STACK_REGISTRY_DIR", home.path().join("stacks"))
+                    .env("FED_NON_INTERACTIVE", "1")
+                    .output()
+                    .expect("Failed to run fed");
+                assert!(
+                    output.status.success(),
+                    "fed {args:?} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+
+            if isolated {
+                fed(&["isolate", "enable"]);
+            }
+            fed(&["start"]);
+            fed(&["stop"]);
+            fed(clean);
+            fed(&["start"]);
+            fed(&["stop"]);
+
+            let installs = fs::read_to_string(workdir.join("installs.txt")).unwrap();
+            assert_eq!(
+                installs.lines().count(),
+                2,
+                "fed {clean:?}, isolated: {isolated}"
+            );
+        }
+    }
+}
