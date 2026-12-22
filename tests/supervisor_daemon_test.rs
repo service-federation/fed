@@ -983,9 +983,128 @@ services:
     assert!(stop.status.success(), "stop failed: {}", combined(&stop));
 
     let restarted = restarted.expect("the restarted web must have its PID recorded");
-    assert_eq!(after_more_checks, Some(restarted), "web was restarted again");
+    assert_eq!(
+        after_more_checks,
+        Some(restarted),
+        "web was restarted again"
+    );
     assert!(
         wait_for_pid_dead(restarted, Duration::from_secs(5)),
         "`fed stop` left the restarted web (PID {restarted}) running"
     );
+}
+
+fn service_status(workdir: &Path, service: &str) -> Option<String> {
+    open_lock_db(workdir)?
+        .query_row(
+            "SELECT status FROM services WHERE id = ?1",
+            rusqlite::params![service],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Any fed command notices a crashed service. That must not stop the
+/// supervisor from restarting it, whether the command leaves the supervisor
+/// running (`logs`, `status`) or replaces it (`restart`, `start`).
+#[test]
+fn test_commands_run_after_a_crash_do_not_disable_the_restart_policy() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workdir = temp_dir.path();
+    let config_path = create_test_config(
+        &temp_dir,
+        r#"
+services:
+  web:
+    process: sleep 343
+    restart: always
+  orders:
+    process: sleep 344
+    restart: always
+"#,
+    );
+
+    let start = run_fed(&config_path, workdir, &["start", "web", "orders"]);
+    assert!(start.status.success(), "start failed: {}", combined(&start));
+    wait_for_live_supervisor(workdir, Duration::from_secs(10));
+
+    let mut results = Vec::new();
+    for command in [
+        &["logs", "web"][..],
+        &["status"],
+        &["restart", "orders"],
+        &["start", "orders"],
+    ] {
+        wait_for_live_supervisor(workdir, Duration::from_secs(10));
+        let web = service_pid(workdir, "web").expect("web has a PID");
+        kill9(web);
+        let output = run_fed(&config_path, workdir, command);
+        assert!(output.status.success(), "{}", combined(&output));
+        let restarted = wait_for_new_pid(workdir, "web", web, Duration::from_secs(40));
+        std::thread::sleep(Duration::from_millis(500));
+        results.push((command, restarted, service_status(workdir, "web")));
+        if restarted.is_none() {
+            break;
+        }
+    }
+
+    let web = service_pid(workdir, "web");
+    let stop = run_fed(&config_path, workdir, &["stop"]);
+    assert!(stop.status.success(), "stop failed: {}", combined(&stop));
+
+    for (command, restarted, status) in results {
+        assert!(
+            restarted.is_some(),
+            "web was not restarted after {command:?}"
+        );
+        assert_ne!(status.as_deref(), Some("stale"), "hidden after {command:?}");
+    }
+    let web = web.expect("web has a PID");
+    assert!(
+        wait_for_pid_dead(web, Duration::from_secs(5)),
+        "`fed stop` left web (PID {web}) running"
+    );
+}
+
+/// Stopping a crashed service before the supervisor gets to it keeps it
+/// stopped, and without a supervisor a crashed service is cleaned up as before.
+#[test]
+fn test_crashed_service_is_still_stoppable_and_cleaned_without_a_supervisor() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workdir = temp_dir.path();
+    let config_path = create_test_config(
+        &temp_dir,
+        r#"
+services:
+  web:
+    process: sleep 345
+    restart: always
+  orders:
+    process: sleep 346
+    restart: always
+"#,
+    );
+
+    let start = run_fed(&config_path, workdir, &["start", "web", "orders"]);
+    assert!(start.status.success(), "start failed: {}", combined(&start));
+    wait_for_live_supervisor(workdir, Duration::from_secs(10));
+    kill9(service_pid(workdir, "web").expect("web has a PID"));
+    let stop = run_fed(&config_path, workdir, &["stop", "web"]);
+    assert!(stop.status.success(), "stop failed: {}", combined(&stop));
+    std::thread::sleep(Duration::from_secs(10));
+    let after_stop = service_pid(workdir, "web").filter(|pid| is_pid_alive(*pid));
+
+    let supervisor = wait_for_live_supervisor(workdir, Duration::from_secs(10));
+    kill9(supervisor);
+    assert!(wait_for_pid_dead(supervisor, Duration::from_secs(5)));
+    let orders = service_pid(workdir, "orders").expect("orders has a PID");
+    kill9(orders);
+    assert!(wait_for_pid_dead(orders, Duration::from_secs(5)));
+    let logs = run_fed(&config_path, workdir, &["logs", "orders"]);
+    let orders_row = service_status(workdir, "orders");
+
+    let _ = run_fed(&config_path, workdir, &["stop"]);
+    assert_eq!(after_stop, None, "`fed stop web` did not hold");
+    assert!(logs.status.success(), "{}", combined(&logs));
+    assert_eq!(orders_row, None, "the crashed row should be removed");
 }

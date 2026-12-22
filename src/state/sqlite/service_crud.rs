@@ -119,6 +119,13 @@ impl SqliteStateTracker {
             .call(move |conn: &mut rusqlite::Connection| {
                 let tx = conn.transaction()?;
 
+                // A row kept after a crash (see `purge_stale_services_except`)
+                // is replaced by this start.
+                tx.execute(
+                    "DELETE FROM services WHERE id = ?1 AND status = 'stale'",
+                    rusqlite::params![&id],
+                )?;
+
                 // Check if service already exists and retrieve its current status
                 let existing_status: Option<String> = tx
                     .query_row(
@@ -1187,20 +1194,70 @@ impl SqliteStateTracker {
         .await
     }
 
+    /// Crashed services that are still meant to be running.
+    pub async fn stale_desired_running_services(&self) -> Result<Vec<String>> {
+        let running = DesiredState::Running.to_string();
+        self.conn
+            .call(
+                move |conn: &mut rusqlite::Connection| -> tokio_rusqlite::Result<Vec<String>> {
+                    let ids = conn
+                        .prepare(
+                            "SELECT id FROM services \
+                             WHERE status = 'stale' AND desired_state = ?1",
+                        )?
+                        .query_map(rusqlite::params![running], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(ids)
+                },
+            )
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Show a restarted service again if a command marked its row as stale
+    /// while it was down. Stale rows are hidden from `fed status` and
+    /// `fed stop`.
+    pub async fn revive_stale_service(&mut self, service_id: &str) -> Result<()> {
+        let service_id = service_id.to_string();
+        let running = Status::Running.to_string();
+        self.with_transaction(move |tx| {
+            tx.execute(
+                "UPDATE services SET status = ?1 WHERE id = ?2 AND status = 'stale'",
+                rusqlite::params![&running, &service_id],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Purge services previously marked as stale by [`SqliteStateTracker::mark_dead_services`].
     ///
     /// Deletes stale service records and their associated port_allocations
     /// (via CASCADE). Call this after managed port information has been collected.
     pub async fn purge_stale_services(&mut self) -> Result<usize> {
+        self.purge_stale_services_except(Vec::new()).await
+    }
+
+    /// Like [`Self::purge_stale_services`], but keeps the rows of `keep`: the
+    /// crashed services that a supervisor is still going to restart. It reads
+    /// their row to decide that.
+    pub async fn purge_stale_services_except(&mut self, keep: Vec<String>) -> Result<usize> {
         let count: usize = self
             .conn
             .call(
-                |conn: &mut rusqlite::Connection| -> tokio_rusqlite::Result<usize> {
+                move |conn: &mut rusqlite::Connection| -> tokio_rusqlite::Result<usize> {
                     let tx = conn.transaction()?;
-                    let removed = tx.execute(
-                        "DELETE FROM services WHERE status = 'stale'",
-                        [],
-                    )?;
+                    let stale: Vec<String> = tx
+                        .prepare("SELECT id FROM services WHERE status = 'stale'")?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let mut removed = 0;
+                    for id in stale.iter().filter(|id| !keep.contains(id)) {
+                        removed += tx.execute(
+                            "DELETE FROM services WHERE id = ?1",
+                            rusqlite::params![id],
+                        )?;
+                    }
                     // Clean up orphaned bind reservations: delete allocated_ports entries
                     // for ports no longer in use by any service (port_allocations) or
                     // global parameter resolution (persisted_ports).
