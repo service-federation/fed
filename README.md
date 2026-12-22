@@ -4,22 +4,40 @@
 [![CI](https://github.com/service-federation/fed/actions/workflows/ci.yml/badge.svg)](https://github.com/service-federation/fed/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/service-federation/fed)](./LICENSE)
 
-**Git isolates files. `fed` isolates the stack.**
+**Docker Compose, plus your local app.**
 
-Run your app natively and its dependencies in Docker from one `fed.yaml`. Give every Git worktree and coding agent its own ports, containers, and volumes — and stop copy-pasting `.env` files across checkouts and teammates.
+`fed` starts the containers in your `compose.yaml`, waits for their health checks, and runs your app natively alongside them. Give any Git worktree its own ports, containers, and volumes with `fed isolate enable`, or run tests against a throwaway database — without editing `compose.yaml`.
 
-```console
-$ fed start
-Starting: api (with deps: database, schema)
+```yaml
+# fed.yaml, next to your compose.yaml
+compose: [./compose.yaml]
 
-  database... ready
-  schema... ready
-  api... ready
+services:
+  api:                        # replaces compose.yaml's api container, keeps its depends_on
+    process: npm run dev      # run your app on the host instead
+    environment:
+      PORT: "{{API_PORT}}"    # auto-named from compose.yaml's published port for api
+      DATABASE_URL: "postgres://postgres:dev@localhost:{{DB_PORT}}/app"
 
-API ready: http://localhost:8080
+scripts:
+  test:
+    isolated: true            # throwaway containers + empty volumes, removed on exit
+    depends_on: [db]
+    environment:
+      DATABASE_URL: "postgres://postgres:dev@localhost:{{DB_PORT}}/app"
+    script: npm test
+
+entrypoint: api
 ```
 
-![fed demo: starting a mixed native and Docker stack, then running an isolated copy from a Git worktree](docs/fed-demo.gif)
+| Command | What it does |
+|---|---|
+| `fed init` | Generates a starter `fed.yaml` from the Compose file in this directory |
+| `fed start` | Starts the containers, waits for healthchecks, then starts your app |
+| `fed test` | Runs `test` against a throwaway database, leaving your dev database untouched |
+| `fed isolate enable` | Gives this worktree its own ports, containers, and volumes |
+
+`fed` never edits `compose.yaml` (it passes overrides to `docker compose` on stdin), so `docker compose up` keeps working. No Compose file? Define the containers in `fed.yaml` instead, as in the [quick start](#quick-start-fedyaml).
 
 ## Install
 
@@ -35,7 +53,7 @@ Prebuilt binaries are on [GitHub Releases](https://github.com/service-federation
 
 ## One stack per Git worktree
 
-Git isolates files. `fed` isolates the runtime state that still collides: declared ports, Docker container names, named volumes, generated secrets, and `.fed/` state.
+A second worktree has its own files, but collides with the first on ports, container names, and volumes. `fed isolate enable` gives it its own — even when `compose.yaml` hardcodes `container_name:` or volume names — plus its own generated secrets.
 
 ```console
 ~/app          $ fed start
@@ -52,7 +70,7 @@ Your primary checkout stays untouched. For coding agents, add this to `AGENTS.md
 ```markdown
 Run `fed isolate enable` before any other fed command in a new worktree.
 Run project tasks through fed so they receive this worktree's ports and credentials.
-Run `fed clean` before removing the worktree.
+Run `fed stop && fed clean` before removing the worktree.
 ```
 
 No editor plugin or agent wrapper is required — the isolation boundary is the checkout directory. Deleted a worktree without stopping it first? `fed prune` finds and cleans up orphaned containers and volumes ([details](docs/advanced.md#cleaning-up-after-deleted-worktrees)). See [Worktrees and coding agents](https://www.service-federation.com/docs/isolation/).
@@ -73,7 +91,7 @@ printf '%s' "$KEY" | fed secrets set STRIPE_KEY   # or from stdin
 
 ## Quick start (`fed.yaml`)
 
-Create `fed.yaml` (or run `fed init`) in your project root:
+Starting without a Compose file? Put the whole stack in `fed.yaml` in your project root:
 
 ```yaml
 parameters:
@@ -113,6 +131,8 @@ fed logs api
 fed stop
 ```
 
+![fed demo: starting a mixed native and Docker stack, then running an isolated copy from a Git worktree](docs/fed-demo.gif)
+
 Want to verify your machine against a runnable Python + PostgreSQL project first?
 
 ```bash
@@ -138,10 +158,10 @@ scripts:
 ```
 
 ```bash
-fed test:integration
+fed test:integration   # shorthand for `fed run test:integration`
 ```
 
-With `isolated: true`, the test gets a throwaway stack and leaves your development database untouched. See [Scripts and tests](https://www.service-federation.com/docs/scripts/).
+With `isolated: true`, the test gets a throwaway stack (including imported Compose services) and leaves your development database untouched. See [Scripts and tests](https://www.service-federation.com/docs/scripts/).
 
 ## More features & reference
 
@@ -149,7 +169,7 @@ With `isolated: true`, the test gets a throwaway stack and leaves your developme
 - **Service variants & shared defaults** — swap implementations behind one service contract (`variants:`) and share config via `defaults:` / `templates:` ([`docs/advanced.md`](docs/advanced.md#one-service-several-implementations)).
 - **Healthcheck timing & startup semantics** — tune `start_period`, `interval`, `probe_timeout`, and `retries` ([`docs/advanced.md`](docs/advanced.md#healthcheck-timing)).
 - **Log retention, private registries, & host networking** — configure log rotation (`logs:`), pull private images via `registry_auth`, pin `platform: linux/amd64`, and reach host services via `host.docker.internal` ([`docs/advanced.md`](docs/advanced.md#log-retention)).
-- **Existing Docker Compose files** — import basic Compose stacks alongside native processes ([`docs/advanced.md`](docs/advanced.md#existing-docker-compose-projects), [Compose docs](https://www.service-federation.com/docs/compose/)).
+- **Existing Docker Compose files** — how ports are named, how to extend or replace a Compose service, and known limits ([`docs/advanced.md`](docs/advanced.md#existing-docker-compose-projects), [Compose docs](https://www.service-federation.com/docs/compose/)).
 
 ### What `fed` touches
 
@@ -157,8 +177,8 @@ With `isolated: true`, the test gets a throwaway stack and leaves your developme
 
 ## Documentation & examples
 
-- [Quickstart](https://www.service-federation.com/docs/) · [Worktrees & coding agents](https://www.service-federation.com/docs/isolation/) · [Team secrets](https://www.service-federation.com/docs/secrets/) · [Configuration reference](https://www.service-federation.com/docs/configuration/) · [Command reference](https://www.service-federation.com/docs/commands/)
-- Examples: [Rails + Sidekiq](./examples/rails-sidekiq.yaml), [FastAPI + Celery](./examples/python-fastapi.yaml), [Go microservices](./examples/go-microservices.yaml), [Node microservices](./examples/nodejs-microservices.yaml), [Service variants](./examples/variants-example.yaml)
+- [Quickstart](https://www.service-federation.com/docs/) · [Docker Compose](https://www.service-federation.com/docs/compose/) · [Worktrees & coding agents](https://www.service-federation.com/docs/isolation/) · [Team secrets](https://www.service-federation.com/docs/secrets/) · [Configuration reference](https://www.service-federation.com/docs/configuration/) · [Command reference](https://www.service-federation.com/docs/commands/)
+- Examples: [Docker Compose + worktrees](./examples/compose-worktrees/), [Rails + Sidekiq](./examples/rails-sidekiq.yaml), [FastAPI + Celery](./examples/python-fastapi.yaml), [Go microservices](./examples/go-microservices.yaml), [Node microservices](./examples/nodejs-microservices.yaml), [Service variants](./examples/variants-example.yaml)
 
 `fed --help` is the command-line source of truth for your installed version.
 

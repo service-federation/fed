@@ -189,7 +189,7 @@ supervision; restarting still requires a restart policy.
 
 ## Existing Docker Compose projects
 
-You do not need to translate every container into fed. Include the Compose file once and fed expands its services and dependency edges into the same graph as native services:
+Run `fed init` in a directory with a Compose file (`compose.yaml`, `compose.yml`, `docker-compose.yml`, or `docker-compose.yaml`) to generate a starter `fed.yaml` that imports it. `fed.yaml` only needs what Compose cannot express — such as a local process that runs on your machine alongside the containers:
 
 ```yaml
 compose:
@@ -199,29 +199,82 @@ services:
   api:
     process: npm run dev
     depends_on: [postgres]
+    environment:
+      DATABASE_URL: "postgres://postgres:dev@localhost:{{POSTGRES_PORT}}/app"
+
+entrypoint: api
 ```
 
-Use a namespace when names could collide, and pass Fed parameters to Compose interpolation once for the whole project:
+Here `postgres` comes from `compose.yaml` and `api` is a new host service added in `fed.yaml`. `fed start` starts `postgres` via Compose, waits for its healthcheck, and then runs `npm run dev`.
+
+Compose stays in charge of the containers. fed runs `docker compose` for each service, keeps `depends_on` as written (including `service_healthy` and `service_completed_successfully`), and reads `.env` and `compose.override.yaml` (or `docker-compose.override.yml`) next to the file. When fed remaps ports or scopes container and volume names, it passes an in-memory override to `docker compose` on stdin — your Compose file on disk is never modified, and `docker compose up` keeps working. You need Docker Compose 2.24.4 or newer.
+
+### Ports
+
+Every fixed host port the Compose file publishes becomes a `type: port` parameter, with the file's port as its default. The parameter is the uppercased service name plus `_PORT`, with non-alphanumeric characters turned into underscores: `postgres` gives `{{POSTGRES_PORT}}` and `my-db` gives `{{MY_DB_PORT}}`. A service that publishes several host ports gets one parameter per port, named after the container port, such as `{{MAIL_PORT_1025}}` and `{{MAIL_PORT_8025}}`. If a name is already taken, `_2` is added to the new one. `fed ports` lists them all.
+
+Reference the parameter rather than hardcoding the port number so isolated worktrees and test runs pick up their allocated port automatically.
+
+Ports left untouched: port ranges, dynamic host ports with no fixed number, and ports you already pass in through `environment:` on the import (see [Import options](#import-options)).
+
+### Change a service from the Compose file
+
+Define a service with the same name in `fed.yaml`.
+
+If the entry specifies how to run the service — with `process:`, `image:`, or `variants:`, for example — it **replaces** the Compose container. It still inherits everything the Compose file lists under `depends_on`; set `depends_on: []` to opt out. This is how you run your app natively on the host when `compose.yaml` already defines a container for it.
+
+Any other entry **extends** the Compose container:
 
 ```yaml
-parameters:
-  DATABASE_PORT:
-    type: port
-
 compose:
-  - file: ./compose.yaml
-    namespace: infrastructure
+  - ./compose.yaml
+
+parameters:
+  DB_PORT: { type: port, default: 5432 }
+
+services:
+  db:
+    ports: ["{{DB_PORT}}:5432"]     # replaces the ports in the Compose file
     environment:
-      DATABASE_PORT: "{{DATABASE_PORT}}"
+      POSTGRES_LOG: all             # added to the container's environment
 ```
 
-That exposes names such as `infrastructure/postgres` and `infrastructure/redis`. The Compose file consumes values with its normal `${DATABASE_PORT}` syntax. Its own `.env`, `env_file`, and container `environment` behavior remain Compose-owned.
+When extending a Compose container, `ports:` replaces the file's published ports and `environment:` merges into the container's environment. Container-definition keys (`build`, `command`, `cwd`, `platform`, `resources`, `tty`, `volumes`) belong in the Compose file unless you replace the service with `process:` or `image:`.
 
-The older per-service `compose_file` + `compose_service` form is still accepted for compatibility but is deprecated; use a top-level import for new configurations.
+(Before 8.4.0, defining a service name in both files was a validation error.)
 
-Compose files with hardcoded host ports work as they are. One checkout starts exactly as it does today. You only need `${VAR}` substitution on a port when you want *two* checkouts of that service running at the same time, because fed exports the allocated value and Compose's own substitution picks it up. Leave a port hardcoded and the second checkout stops on the bind rather than quietly sharing the first one's container. So you can retrofit ports when you actually hit a collision.
+### Second checkouts and test runs
 
-[`examples/compose-siblings/`](../examples/compose-siblings/) is a runnable Postgres and Redis project exercised against a real Docker daemon by the integration suite.
+After `fed isolate enable`, a worktree gets its own ports, containers, volumes, and networks — even when the Compose file hardcodes `container_name:` or a volume or network `name:`. Your primary checkout keeps the original names and ports from the file, and `fed clean` in an isolated worktree removes only that worktree's fed-managed volumes (leaving the primary checkout's Compose volumes untouched).
+
+Two things stay shared across checkouts: resources marked `external: true`, and bind mounts pointing outside the checkout. Relative bind mounts already resolve inside each worktree.
+
+A script with `isolated: true` gets throwaway containers and empty volumes in the same way, and removes them when it finishes (including on failure or Ctrl+C). Your development database is not touched.
+
+### Import options
+
+```yaml
+compose:
+  - file: ./infrastructure/compose.yaml
+    namespace: infrastructure
+    profiles: [development]
+    environment:
+      POSTGRES_VERSION: "16"
+```
+
+- `namespace` prefixes the imported service names when two Compose files define services with the same name. The database becomes `infrastructure/postgres`, and its port `{{INFRASTRUCTURE_POSTGRES_PORT}}`.
+- `profiles` enables Compose profiles.
+- `environment` sets the variables the Compose file interpolates with `${...}`. Values can contain fed parameters.
+
+### Limits
+
+- **Containers cannot reach a replaced service by its Compose name**, because it no longer runs in Docker. Point the container at `host.docker.internal` and the host port (for example, `{{API_PORT}}`). On Linux, the container also needs `extra_hosts: ["host.docker.internal:host-gateway"]`.
+- **A failing healthcheck warns instead of aborting.** When a container stays up without passing its healthcheck, `fed start` prints a warning and continues, whereas `docker compose up` fails if another service waits for it with `service_healthy` (see [Startup health semantics](#startup-health-semantics)).
+- **One-shot containers need `service_completed_successfully`.** If no service in the Compose file waits for a migration or seed container with `condition: service_completed_successfully`, fed cannot tell that it is meant to exit; it will not wait for completion and will report the container as stopped.
+
+The older per-service form (`compose_file` and `compose_service`) still works as before and is deprecated. It does not remap ports or rename containers and volumes.
+
+[`examples/compose-siblings/`](../examples/compose-siblings/) and [`examples/compose-worktrees/`](../examples/compose-worktrees/) are small runnable examples.
 
 ## Container images, registries, and host networking
 
