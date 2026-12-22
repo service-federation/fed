@@ -563,7 +563,16 @@ async fn run() -> anyhow::Result<()> {
             selection.with_running(&commands::registered_variants(&config, &work_dir).await)?;
     }
     let mut config = config;
-    fed::config::variants::resolve_variants(&mut config, &selection, &cli.profile)?;
+    if let Err(error) =
+        fed::config::variants::resolve_variants(&mut config, &selection, &cli.profile)
+    {
+        return match &cli.command {
+            Commands::Stop { services } => {
+                stop_unresolved(&config, &work_dir, services, error.into(), &out).await
+            }
+            _ => Err(error.into()),
+        };
+    }
     // Remember what `--variant` chose, once it has resolved: the next
     // `fed start web`, `fed restart` or supervisor refresh must not forget it.
     if !cli.variant.is_empty()
@@ -778,17 +787,40 @@ async fn run() -> anyhow::Result<()> {
 
     let result = async {
         // Build orchestrator with all settings applied and initialized
-        let mut orchestrator = Orchestrator::builder()
-            .config(config.clone())
-            .work_dir(work_dir)
-            .run_context(run_context)
-            .randomize_ports(randomize)
-            .replace_mode(replace)
-            .dry_run(dry_run)
-            .auto_resolve_conflicts(auto_resolve)
-            .readonly(readonly)
-            .build()
-            .await?;
+        let build = |readonly| {
+            Orchestrator::builder()
+                .config(config.clone())
+                .work_dir(work_dir.clone())
+                .run_context(run_context.clone())
+                .randomize_ports(randomize)
+                .replace_mode(replace)
+                .dry_run(dry_run)
+                .auto_resolve_conflicts(auto_resolve)
+                .readonly(readonly)
+                .build()
+        };
+        // Set when the config could not be resolved and the command goes on
+        // without it.
+        let mut unresolved = false;
+        let mut orchestrator = match build(readonly).await {
+            Ok(orchestrator) => orchestrator,
+            // Stopping, reading logs and cleaning up must work when the
+            // config has since changed, or a secret cannot be fetched.
+            Err(error) => match &cli.command {
+                Commands::Stop { services } => {
+                    return stop_unresolved(&config, &work_dir, services, error.into(), &out).await;
+                }
+                Commands::Logs { .. } | Commands::Clean { .. } => {
+                    let Ok(orchestrator) = build(true).await else {
+                        return Err(error.into());
+                    };
+                    out.warning(&format!("Warning: Config could not be resolved: {error}"));
+                    unresolved = true;
+                    orchestrator
+                }
+                _ => return Err(error.into()),
+            },
+        };
 
         match cli.command {
             Commands::Start {
@@ -943,6 +975,9 @@ async fn run() -> anyhow::Result<()> {
             Commands::Install { services } => {
                 commands::run_install(&orchestrator, &config, services, &out).await?;
             }
+            Commands::Clean { services } if unresolved => {
+                commands::run_clean_unresolved(&orchestrator, &config, services, &out).await?;
+            }
             Commands::Clean { services } => {
                 commands::run_clean(&orchestrator, &config, services, &out).await?;
             }
@@ -1016,6 +1051,21 @@ async fn run() -> anyhow::Result<()> {
         out.warning(&format!("Failed to resume the service supervisor: {error}"));
     }
     result
+}
+
+/// `fed stop` for a config that loads but cannot be resolved.
+async fn stop_unresolved(
+    config: &fed::config::Config,
+    work_dir: &std::path::Path,
+    services: &[String],
+    error: anyhow::Error,
+    out: &dyn output::UserOutput,
+) -> anyhow::Result<()> {
+    out.warning(&format!(
+        "Warning: Config could not be resolved ({error}), stopping from state tracker"
+    ));
+    let services = config.expand_service_selection(services);
+    commands::run_stop_from_state(work_dir, services, out).await
 }
 
 /// True for the subcommands that run detached from the caller's terminal,

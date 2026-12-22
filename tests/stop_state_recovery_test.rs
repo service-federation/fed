@@ -493,3 +493,73 @@ fn test_start_recovers_when_tracked_launcher_is_killed_but_child_survives() {
         String::from_utf8_lossy(&stop.stderr),
     );
 }
+
+/// Edits after which the config still loads but cannot be resolved.
+#[test]
+fn test_stop_logs_and_clean_work_when_config_no_longer_resolves() {
+    let running = r#"
+services:
+  alpha:
+    process: |
+      echo "alpha started"
+      exec sleep 300
+    clean: echo cleaned > cleaned.txt
+"#;
+    let edits = [
+        // An undeclared parameter.
+        running.replace("exec sleep 300", "exec sleep {{NOPE}}"),
+        // A manual secret a teammate added, which has no value here.
+        format!(
+            "parameters:\n  API_KEY: {{ type: secret, source: manual }}\n{}",
+            running.replace("exec sleep 300", "exec sleep {{API_KEY}}")
+        ),
+        // A Compose file that a branch switch removed.
+        format!("compose:\n  - file: missing.yaml\n{running}"),
+        // A variant of a running service that was removed.
+        "services:\n  alpha:\n    default_variant: other\n    variants:\n      other:\n        process: sleep 1\n"
+            .to_string(),
+    ];
+
+    for edit in edits {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let workdir = temp_dir.path().to_str().unwrap().to_string();
+        let config_path = create_test_config(&temp_dir, "fed.yaml", running);
+        let config = config_path.to_str().unwrap().to_string();
+        let fed = |command: &[&str]| {
+            let mut args = vec!["-c", &config, "-w", &workdir];
+            args.extend_from_slice(command);
+            run_fed(&args)
+        };
+
+        let start = fed(&["start", "alpha"]);
+        assert!(start.status.success(), "{:?}", start);
+        let pid = get_service_pid(temp_dir.path(), "alpha").expect("alpha has a pid");
+        overwrite_config(&config_path, &edit);
+
+        let logs = fed(&["logs", "alpha"]);
+        let clean = fed(&["clean"]);
+        let stop = fed(&["stop"]);
+        let stopped = wait_for_pid_exit(pid, Duration::from_secs(10));
+        if !stopped {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+
+        assert!(stop.status.success(), "{edit}\n{:?}", stop);
+        assert!(stopped, "{edit}\nalpha still runs");
+        if edit.contains("variants:") {
+            continue;
+        }
+        assert!(
+            String::from_utf8_lossy(&logs.stdout).contains("alpha started"),
+            "{edit}\n{:?}",
+            logs
+        );
+        assert!(!clean.status.success(), "{edit}\n{:?}", clean);
+        assert!(
+            String::from_utf8_lossy(&clean.stderr).contains("no volume was removed for: alpha"),
+            "{edit}\n{:?}",
+            clean
+        );
+        assert!(!temp_dir.path().join("cleaned.txt").exists(), "{edit}");
+    }
+}
