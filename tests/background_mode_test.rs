@@ -483,3 +483,47 @@ fn background_mode_process_tree_fully_stopped() {
         );
     }
 }
+
+/// The overall stop timeout must not cut a service's own `grace_period` short.
+/// The timeout is lowered here so that the test need not wait 30 seconds.
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_waits_out_a_grace_period_longer_than_the_stop_timeout() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config = support::parse_checked(
+        r#"
+services:
+  catalog:
+    grace_period: 10s
+    process: |
+      trap 'sleep 3; echo flushed > flushed.txt; exit 0' TERM
+      echo ready > ready.txt
+      while :; do sleep 0.2; done
+"#,
+    );
+    let orchestrator = fed::Orchestrator::builder()
+        .config(config)
+        .work_dir(temp_dir.path().to_path_buf())
+        .run_context(fed::RunContext {
+            output_mode: fed::OutputMode::File,
+            ..Default::default()
+        })
+        .stop_timeout(std::time::Duration::from_secs(1))
+        .build()
+        .await
+        .unwrap();
+    orchestrator.start("catalog").await.unwrap();
+    for _ in 0..50 {
+        if temp_dir.path().join("ready.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    orchestrator.stop("catalog").await.unwrap();
+
+    assert!(
+        temp_dir.path().join("flushed.txt").exists(),
+        "catalog was killed before it finished shutting down"
+    );
+}
