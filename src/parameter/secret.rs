@@ -484,7 +484,7 @@ fn parse_cache_stamps(content: &str) -> HashMap<String, u64> {
 }
 
 /// Load key-value pairs from an existing .env file, if it exists.
-fn load_existing_env(path: &Path) -> HashMap<String, String> {
+pub(crate) fn load_existing_env(path: &Path) -> HashMap<String, String> {
     if !path.exists() {
         return HashMap::new();
     }

@@ -94,13 +94,25 @@ pub fn topological_sort(params: &HashMap<String, Parameter>) -> Result<Vec<Strin
 /// Execute a generate command, interpolating `{{PARAM}}` references
 /// from already-resolved values.
 pub fn run_generate_command(command: &str, resolved: &HashMap<String, String>) -> Result<String> {
+    run_command(command, resolved, &HashSet::new())
+}
+
+/// [`run_generate_command`] where the values of the names in `as_data` are
+/// handed to the shell in variables rather than pasted into the command.
+fn run_command(
+    command: &str,
+    resolved: &HashMap<String, String>,
+    as_data: &HashSet<String>,
+) -> Result<String> {
     // Interpolate {{PARAM}} references.
-    let interpolated = crate::parameter::Resolver::resolve_template_static(command, resolved)?;
+    let (template, variables) = use_variables(command, resolved, as_data);
+    let interpolated = crate::parameter::Resolver::resolve_template_static(&template, resolved)?;
 
     // Run via sh -c, capture stdout.
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(&interpolated)
+        .envs(variables)
         .output()
         .map_err(|e| Error::TemplateResolution(format!("Failed to run generate command: {e}")))?;
 
@@ -132,6 +144,71 @@ pub fn run_generate_command(command: &str, resolved: &HashMap<String, String>) -
     Ok(value)
 }
 
+/// Replace the placeholders named in `as_data` with shell variables, and return
+/// the values to set for them. A value then reaches the command as it is,
+/// quotes and `$` included, and the shell never runs any of it.
+fn use_variables(
+    command: &str,
+    resolved: &HashMap<String, String>,
+    as_data: &HashSet<String>,
+) -> (String, Vec<(String, String)>) {
+    let mut template = String::new();
+    let mut variables = Vec::new();
+    let mut copied = 0;
+    for captures in crate::parameter::resolver::get_template_regex().captures_iter(command) {
+        let name = captures[1].trim();
+        let (Some(placeholder), Some(value)) = (
+            captures.get(0),
+            resolved.get(name).filter(|_| as_data.contains(name)),
+        ) else {
+            continue;
+        };
+        let variable = format!("FED_REF_{}", variables.len());
+        template.push_str(&command[copied..placeholder.start()]);
+        template.push_str(&match open_quote(&command[..placeholder.start()]) {
+            None => format!("\"${{{variable}}}\""),
+            Some('"') => format!("${{{variable}}}"),
+            Some(_) => format!("'\"${{{variable}}}\"'"),
+        });
+        copied = placeholder.end();
+        variables.push((variable, value.clone()));
+    }
+    template.push_str(&command[copied..]);
+    (template, variables)
+}
+
+/// The quote that is open at the end of a piece of shell text, if any. `$( )`
+/// starts afresh, also inside double quotes.
+fn open_quote(shell: &str) -> Option<char> {
+    let mut outer = Vec::new();
+    let mut open = None;
+    let mut chars = shell.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => open = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (_, '$') if chars.peek() == Some(&'(') => {
+                chars.next();
+                outer.push(open.take());
+            }
+            (None, '(') => outer.push(None),
+            (None, ')') => open = outer.pop().flatten(),
+            (None, '\'' | '"') => open = Some(c),
+            // A comment, in which an apostrophe opens nothing.
+            (None, '#') if previous.is_whitespace() => {
+                while chars.next_if(|&next| next != '\n').is_some() {}
+            }
+            _ => {}
+        }
+        previous = c;
+    }
+    open
+}
+
 /// Resolve all `generate` parameters in DAG order with invalidation.
 ///
 /// `existing_values`: values already persisted (from .fed/secrets.generated.env).
@@ -140,6 +217,17 @@ pub fn resolve_generate_params(
     params: &HashMap<String, Parameter>,
     existing_values: &HashMap<String, String>,
     resolved_so_far: &HashMap<String, String>,
+) -> Result<Vec<GenerateResult>> {
+    resolve_with_data(params, existing_values, resolved_so_far, &HashSet::new())
+}
+
+/// [`resolve_generate_params`] where the values of the names in `as_data`, such
+/// as values from the vault, are never read by the shell as part of a command.
+pub(crate) fn resolve_with_data(
+    params: &HashMap<String, Parameter>,
+    existing_values: &HashMap<String, String>,
+    resolved_so_far: &HashMap<String, String>,
+    as_data: &HashSet<String>,
 ) -> Result<Vec<GenerateResult>> {
     let order = topological_sort(params)?;
 
@@ -180,7 +268,7 @@ pub fn resolve_generate_params(
         };
 
         if should_generate {
-            let value = run_generate_command(cmd, &resolved)?;
+            let value = run_command(cmd, &resolved, as_data)?;
             resolved.insert(name.clone(), value.clone());
             invalidated.insert(name.clone());
             results.push(GenerateResult {
