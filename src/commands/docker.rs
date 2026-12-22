@@ -11,20 +11,20 @@ use std::path::Path;
 /// This is relevant for Docker builds that default-tag with the git short hash,
 /// since the tag won't reflect the actual file contents if the tree is dirty.
 pub fn warn_if_dirty_tree() {
-    if let Ok(output) = std::process::Command::new("git")
-        .args(["diff", "--quiet"])
-        .output()
-        && !output.status.success()
-    {
+    // `git diff --quiet` exits 1 for changes, and higher when it cannot look,
+    // as outside a repository.
+    let has_changes = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .is_ok_and(|output| output.status.code() == Some(1))
+    };
+    if has_changes(&["diff", "--quiet"]) {
         eprintln!(
             "Warning: Git working tree has uncommitted changes. Docker images will be tagged with the current commit hash, which may not reflect the actual contents."
         );
     }
-    if let Ok(output) = std::process::Command::new("git")
-        .args(["diff", "--quiet", "--cached"])
-        .output()
-        && !output.status.success()
-    {
+    if has_changes(&["diff", "--quiet", "--cached"]) {
         eprintln!(
             "Warning: Git index has staged but uncommitted changes. Docker images will be tagged with the current commit hash, which may not reflect the actual contents."
         );
