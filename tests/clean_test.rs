@@ -434,6 +434,34 @@ services:
     }
 }
 
+/// A service of an imported Compose file with a `namespace` has a `/` in its
+/// name.
+#[test]
+fn a_namespaced_service_installs_and_cleans() {
+    let config_content = r#"
+services:
+  "catalog/api":
+    process: "sleep 1"
+    install: "echo installed"
+    clean: "echo cleaned"
+"#;
+    let (temp_dir, config_path) = create_clean_test_config(config_content);
+    let workdir = temp_dir.path().to_str().unwrap();
+
+    for args in [&["install", "catalog/api"][..], &["clean"]] {
+        let output = Command::new(fed_binary())
+            .args(["-c", config_path.to_str().unwrap(), "-w", workdir])
+            .args(args)
+            .output()
+            .expect("Failed to run fed");
+        assert!(
+            output.status.success(),
+            "fed {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 // Docker volume tests (only run if Docker is available)
 fn is_docker_available() -> bool {
     Command::new("docker")
