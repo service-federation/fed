@@ -45,6 +45,7 @@ pub struct OrchestratorBuilder {
     auto_resolve_conflicts: bool,
     randomize_ports: bool,
     replace_mode: bool,
+    supervisor_was_running: bool,
     dry_run: bool,
     readonly: bool,
     supervisor_attach: bool,
@@ -63,6 +64,7 @@ impl OrchestratorBuilder {
             auto_resolve_conflicts: false,
             randomize_ports: false,
             replace_mode: false,
+            supervisor_was_running: false,
             dry_run: false,
             readonly: false,
             supervisor_attach: false,
@@ -180,6 +182,13 @@ impl OrchestratorBuilder {
         self
     }
 
+    /// Say that the caller stopped a running supervisor and will start it
+    /// again, so that crashed services it was going to restart are kept.
+    pub fn supervisor_was_running(mut self, was_running: bool) -> Self {
+        self.supervisor_was_running = was_running;
+        self
+    }
+
     /// Set an isolation ID for this orchestrator's Docker containers and
     /// persisted port scope.
     ///
@@ -263,6 +272,7 @@ impl OrchestratorBuilder {
         if self.replace_mode {
             orchestrator.set_replace_mode(true);
         }
+        orchestrator.supervisor_was_running = self.supervisor_was_running;
         // Must precede initialize(): see isolation_id()'s doc comment.
         if let Some(id) = self.isolation_id {
             orchestrator.set_isolation_id(id);
