@@ -785,6 +785,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
+    let mut exit_code = None;
     let result = async {
         // Build orchestrator with all settings applied and initialized
         let build = |readonly| {
@@ -834,7 +835,7 @@ async fn run() -> anyhow::Result<()> {
                 isolate: _,
                 jobs,
             } => {
-                let exit_code = commands::run_start(
+                exit_code = commands::run_start(
                     &mut orchestrator,
                     &config,
                     services,
@@ -857,15 +858,6 @@ async fn run() -> anyhow::Result<()> {
                     &out,
                 )
                 .await?;
-
-                // Every state write is already committed, so exiting here
-                // only skips the remaining drops.
-                if let Some(code) = exit_code {
-                    use std::io::Write;
-                    let _ = std::io::stdout().flush();
-                    let _ = std::io::stderr().flush();
-                    std::process::exit(code);
-                }
             }
             Commands::Stop { services } => {
                 commands::run_stop(&mut orchestrator, &config, services, &out).await?;
@@ -1049,6 +1041,16 @@ async fn run() -> anyhow::Result<()> {
         )
     {
         out.warning(&format!("Failed to resume the service supervisor: {error}"));
+    }
+    // Every state write is already committed, so exiting here only skips the
+    // remaining drops.
+    if result.is_ok()
+        && let Some(code) = exit_code
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(code);
     }
     result
 }

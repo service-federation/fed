@@ -90,3 +90,82 @@ entrypoint: db-client
         "the error must carry the container's last output: {message}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_healthcheck_wait_and_exits_130() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let work_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work_dir.path().join("fed.yaml"),
+        r#"
+services:
+  web:
+    process: echo $$ > web.pid; exec sleep 300
+    healthcheck:
+      command: "false"
+      timeout: 120s
+  api:
+    process: echo started > api.started; exec sleep 300
+    depends_on: [web]
+entrypoint: api
+"#,
+    )
+    .unwrap();
+    let mut start = Command::new(env!("CARGO_BIN_EXE_fed"))
+        .arg("start")
+        .current_dir(work_dir.path())
+        .env("HOME", work_dir.path())
+        .env("FED_STACK_REGISTRY_DIR", work_dir.path().join("stacks"))
+        .env("FED_NON_INTERACTIVE", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        let written = std::fs::read_to_string(work_dir.path().join("web.pid")).unwrap_or_default();
+        if written.ends_with('\n') {
+            break written.trim().to_string();
+        }
+        assert!(Instant::now() < deadline, "web did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Past fed's startup crash check, into the healthcheck wait.
+    std::thread::sleep(Duration::from_secs(1));
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(start.id() as i32),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = start.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = start.kill();
+            let _ = start.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let alive = Command::new("kill")
+        .args(["-0", &pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    if alive {
+        let _ = Command::new("kill").arg(&pid).status();
+    }
+
+    let status = status.expect("fed start kept waiting after Ctrl+C");
+    assert_eq!(status.code(), Some(130));
+    assert!(!alive, "the service this start spawned is still running");
+    assert!(!work_dir.path().join("api.started").exists());
+}
