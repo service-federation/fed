@@ -58,6 +58,7 @@ pub async fn run_start(
         start_lock,
     } = opts;
     let jobs = jobs.max(1);
+    super::reject_unknown_tags(config, &services)?;
     let services_to_start =
         if all || (services.is_empty() && config.entrypoint.as_deref() == Some("*")) {
             let mut names: Vec<_> = orchestrator.get_config().services.keys().cloned().collect();
@@ -86,6 +87,13 @@ pub async fn run_start(
 
     // Handle dry run mode - show what would happen without starting services
     if dry_run {
+        let known = &orchestrator.get_config().services;
+        if let Some(missing) = services_to_start
+            .iter()
+            .find(|name| !known.contains_key(*name) && !config.services.contains_key(*name))
+        {
+            anyhow::bail!(unknown_service_error(config, missing, &profiles));
+        }
         run_dry_run(orchestrator, config, services_to_start, out).await?;
         return Ok(None);
     }
