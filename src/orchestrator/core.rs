@@ -1292,6 +1292,13 @@ impl Orchestrator {
         lifecycle.run_clean(service_name).await
     }
 
+    /// Forget which services have run `install:`, in the current isolation
+    /// scope.
+    pub fn clear_install_markers(&self) -> Result<()> {
+        crate::markers::LifecycleMarkers::new(self.work_dir.clone(), self.isolation_id.clone())
+            .clear_all_installed()
+    }
+
     /// Run build command for a service.
     pub async fn run_build(
         &self,
