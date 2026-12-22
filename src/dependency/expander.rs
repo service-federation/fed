@@ -27,8 +27,10 @@ struct Declaring<'a> {
     dependencies: &'a HashMap<String, Dependency>,
     /// Relative `file://` repositories are found from here.
     dir: &'a Path,
-    /// What the import's `parameters:` templates may refer to.
-    parameters: &'a HashMap<String, String>,
+    /// What the import's `parameters:` templates may refer to. `None` when
+    /// only the services are wanted, not their values: then nothing is
+    /// resolved or cloned.
+    parameters: Option<&'a HashMap<String, String>>,
 }
 
 /// Expands external services into the parent configuration.
@@ -84,13 +86,41 @@ impl<'a> ExternalServiceExpander<'a> {
                 Declaring {
                     dependencies: &self.config.dependencies,
                     dir: &self.work_dir,
-                    parameters: self.resolver.get_resolved_parameters(),
+                    parameters: Some(self.resolver.get_resolved_parameters()),
                 },
                 &mut Vec::new(),
             )?;
         }
 
         Ok(config)
+    }
+
+    /// The imports that are already on disk, without resolving any values.
+    ///
+    /// For commands that only report what is running: it needs no parameters,
+    /// runs nothing and never clones or updates a repository. An import that
+    /// cannot be read is left as written.
+    pub(crate) fn expand_present(&self) -> Config {
+        let mut config = self.config.clone();
+        for (name, service) in self.find_external_services() {
+            let mut attempt = config.clone();
+            let declaring = Declaring {
+                dependencies: &self.config.dependencies,
+                dir: &self.work_dir,
+                parameters: None,
+            };
+            match self.expand_single_service(
+                &mut attempt,
+                &name,
+                &service,
+                declaring,
+                &mut Vec::new(),
+            ) {
+                Ok(()) => config = attempt,
+                Err(e) => tracing::debug!("not showing the import '{}': {}", name, e),
+            }
+        }
+        config
     }
 
     /// Find all services with type: external
@@ -132,14 +162,21 @@ impl<'a> ExternalServiceExpander<'a> {
         })?;
 
         // Clone/update the external repo
-        let target_path = self.resolve_dependency_path(dep_name, dependency, declaring.dir)?;
+        let target_path = self.resolve_dependency_path(
+            dep_name,
+            dependency,
+            declaring.dir,
+            declaring.parameters.is_some(),
+        )?;
 
         // Load external config
         let external_config = self.load_external_config(&target_path)?;
 
         // Build parameter mapping from parent to external
-        let parameter_mapping =
-            self.build_parameter_mapping(service_config, declaring.parameters)?;
+        let parameter_mapping = match declaring.parameters {
+            Some(parameters) => Some(self.build_parameter_mapping(service_config, parameters)?),
+            None => None,
+        };
 
         // Get the target service name in external config
         let target_service_name = service_config.service.as_ref().ok_or_else(|| {
@@ -200,7 +237,7 @@ impl<'a> ExternalServiceExpander<'a> {
                     import_service,
                     service_name,
                     &target_path,
-                    &parameter_mapping,
+                    parameter_mapping.as_ref(),
                 )?;
                 if import_name == *target_service_name {
                     adjusted_service = with_importer_settings(service_config, &adjusted_service)?;
@@ -220,7 +257,7 @@ impl<'a> ExternalServiceExpander<'a> {
                         Declaring {
                             dependencies: &external_config.dependencies,
                             dir: &target_path,
-                            parameters: &parameter_mapping,
+                            parameters: parameter_mapping.as_ref(),
                         },
                         chain,
                     )?;
@@ -238,13 +275,13 @@ impl<'a> ExternalServiceExpander<'a> {
         dep_name: &str,
         dependency: &Dependency,
         declaring_dir: &Path,
+        fetch: bool,
     ) -> Result<PathBuf> {
         if dependency.repo.starts_with("file://") {
             let relative_path = dependency.repo.trim_start_matches("file://");
             Ok(declaring_dir.join(relative_path))
         } else {
             let cache_dir = self.work_dir.join(".service-federation/dependencies");
-            std::fs::create_dir_all(&cache_dir)?;
 
             let repo_name = dependency
                 .repo
@@ -254,7 +291,11 @@ impl<'a> ExternalServiceExpander<'a> {
                 .trim_end_matches(".git");
 
             let target = cache_dir.join(repo_name);
+            if !fetch {
+                return Ok(target);
+            }
 
+            std::fs::create_dir_all(&cache_dir)?;
             GitOperations::clone_or_update(
                 &dependency.repo,
                 dependency.branch.as_deref(),
@@ -303,7 +344,7 @@ impl<'a> ExternalServiceExpander<'a> {
         import_service: &Service,
         parent_service_name: &str,
         target_path: &Path,
-        parameter_mapping: &HashMap<String, String>,
+        parameter_mapping: Option<&HashMap<String, String>>,
     ) -> Result<Service> {
         let mut adjusted = import_service.clone();
 
@@ -316,6 +357,17 @@ impl<'a> ExternalServiceExpander<'a> {
                 None => target_path.to_string_lossy().to_string(),
             });
         }
+
+        // Adjust dependencies to use namespaced names
+        adjusted.depends_on = adjusted
+            .depends_on
+            .iter()
+            .map(|dep| DependsOn::Simple(format!("{}:{}", parent_service_name, dep.service_name())))
+            .collect();
+
+        let Some(parameter_mapping) = parameter_mapping else {
+            return Ok(adjusted);
+        };
 
         // Resolve templates in various fields
         if let Some(ref process) = adjusted.process {
@@ -347,13 +399,6 @@ impl<'a> ExternalServiceExpander<'a> {
         if let Some(ref healthcheck) = adjusted.healthcheck {
             adjusted.healthcheck = Some(self.resolve_healthcheck(healthcheck, parameter_mapping)?);
         }
-
-        // Adjust dependencies to use namespaced names
-        adjusted.depends_on = adjusted
-            .depends_on
-            .iter()
-            .map(|dep| DependsOn::Simple(format!("{}:{}", parent_service_name, dep.service_name())))
-            .collect();
 
         Ok(adjusted)
     }
@@ -762,5 +807,57 @@ services:
             imported.cwd.as_deref(),
             temp_dir.path().join("lib").to_str()
         );
+    }
+
+    #[test]
+    fn expanding_what_is_present_clones_nothing_and_needs_no_values() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        write_repo(
+            temp_dir.path(),
+            "lib",
+            r#"
+services:
+  target: { expose: true, process: "echo {{UNKNOWN}}", depends_on: [helper] }
+  helper: { process: echo helper }
+"#,
+        );
+        let mut config = make_importer_config("lib");
+        config
+            .services
+            .get_mut("imported")
+            .unwrap()
+            .parameters
+            .insert("UNKNOWN".to_string(), "{{NOT_RESOLVED}}".to_string());
+        config.dependencies.insert(
+            "remote".to_string(),
+            Dependency {
+                repo: "https://example.invalid/orders.git".to_string(),
+                branch: None,
+            },
+        );
+        config.services.insert(
+            "orders".to_string(),
+            Service {
+                dependency: Some("remote".to_string()),
+                service: Some("target".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let resolver = Resolver::new();
+        let expanded =
+            ExternalServiceExpander::new(&config, &resolver, temp_dir.path().to_path_buf())
+                .expand_present();
+
+        assert_eq!(
+            expanded.services["imported"].process.as_deref(),
+            Some("echo {{UNKNOWN}}")
+        );
+        assert!(expanded.services.contains_key("imported:helper"));
+        assert_eq!(
+            expanded.services["orders"].service_type(),
+            ServiceType::External
+        );
+        assert!(!temp_dir.path().join(".service-federation").exists());
     }
 }

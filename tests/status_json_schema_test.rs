@@ -241,3 +241,40 @@ services:
     let stop = fed(&temp_dir, &["stop"]);
     assert!(stop.status.success(), "stop failed: {}", combined(&stop));
 }
+
+#[test]
+fn imported_services_show_as_running() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let lib = temp_dir.path().join("lib");
+    fs::create_dir(&lib).unwrap();
+    fs::write(
+        lib.join("fed.yaml"),
+        r#"
+services:
+  web: { expose: true, process: "sleep 300", depends_on: [helper] }
+  helper: { process: "sleep 300" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("fed.yaml"),
+        r#"
+dependencies: { lib: { repo: "file://lib" } }
+services:
+  web: { dependency: lib, service: web }
+entrypoint: web
+"#,
+    )
+    .unwrap();
+
+    let start = fed(&temp_dir, &["start"]);
+    assert!(start.status.success(), "{}", combined(&start));
+    let status = status_json(&temp_dir);
+    let stop = fed(&temp_dir, &["stop"]);
+    assert!(stop.status.success(), "{}", combined(&stop));
+
+    for name in ["web", "web:helper"] {
+        assert_eq!(status[name]["status"], "running", "{status}");
+        assert_eq!(status[name]["service_type"], "process", "{status}");
+    }
+}
