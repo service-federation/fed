@@ -572,7 +572,11 @@ impl<'a> ServiceLifecycleCommands<'a> {
             .ok_or_else(|| Error::ServiceNotFound(service_name.to_string()))?;
 
         let has_clean_cmd = service_config.clean.is_some();
-        let has_volumes = !service_config.volumes.is_empty();
+        // Outside isolation, an imported Compose service keeps the volume names
+        // Compose gives them. They are Compose's to remove, and the names built
+        // below would be those of fed's own services.
+        let compose_owned = service_config.compose_imported && self.isolation_id.is_none();
+        let has_volumes = !service_config.volumes.is_empty() && !compose_owned;
 
         // If no clean command and no volumes, nothing to do
         if !has_clean_cmd && !has_volumes {

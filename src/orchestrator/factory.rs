@@ -6,6 +6,7 @@
 //! - Restoring state (PIDs, container IDs) for existing services
 //! - Docker container validation
 
+use crate::compose_import::ComposeScope;
 use crate::config::ServiceType;
 use crate::error::{Error, Result, validate_pid_for_check};
 use crate::service::{
@@ -243,6 +244,11 @@ impl Orchestrator {
                 service.clone(),
                 env,
                 work_dir,
+                match &self.isolation_id {
+                    None => ComposeScope::Checkout,
+                    Some(id) if self.throwaway => ComposeScope::Throwaway(id.clone()),
+                    Some(id) => ComposeScope::Isolated(id.clone()),
+                },
             )?),
             ServiceType::Oneshot => Box::new(OneshotService::new(
                 name.to_string(),
@@ -359,6 +365,18 @@ impl Orchestrator {
         Box::new(ext_service)
     }
 
+    /// The configured service a row in the state database belongs to.
+    ///
+    /// The id is the service's name. A service from a Compose import with a
+    /// namespace has a `/` in its name, and older rows may have a prefix that is
+    /// not part of the name.
+    pub(super) fn service_name_of<'a>(&self, service_id: &'a str) -> &'a str {
+        if self.config.services.contains_key(service_id) {
+            return service_id;
+        }
+        service_id.split('/').next_back().unwrap_or(service_id)
+    }
+
     /// Restore PIDs and container IDs for existing services from a
     /// caller-supplied snapshot of persisted state.
     ///
@@ -376,8 +394,7 @@ impl Orchestrator {
         let mut missing_services = Vec::new();
 
         for (service_id, service_state) in state_services {
-            // Extract service name from ID (format: "namespace/name")
-            let service_name = service_id.split('/').next_back().unwrap_or(&service_id);
+            let service_name = self.service_name_of(&service_id);
             let mut missing = false;
 
             if let Some(manager_arc) = services.get_mut(service_name) {
@@ -435,7 +452,13 @@ impl Orchestrator {
                     .as_any_mut()
                     .downcast_mut::<DockerComposeService>()
                     .is_some();
-                if is_compose
+                if is_compose && service_state.status == crate::service::Status::Completed {
+                    if let Some(compose) =
+                        manager.as_any_mut().downcast_mut::<DockerComposeService>()
+                    {
+                        compose.restore_status(crate::service::Status::Completed);
+                    }
+                } else if is_compose
                     && matches!(
                         service_state.status,
                         crate::service::Status::Starting

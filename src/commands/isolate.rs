@@ -48,7 +48,7 @@ async fn enable(
     super::ports::ensure_services_stopped(work_dir, force, out).await?;
 
     // Load config
-    let parser = ConfigParser::new();
+    let parser = ConfigParser::with_work_dir(Some(work_dir.to_path_buf()));
     let resolved_config = if let Some(path) = config_path {
         path
     } else {
@@ -100,7 +100,9 @@ async fn enable(
         out.status(&format!("  {:>5}  {}", port, param));
     }
     out.blank();
-    out.status("Services will use unique container names and these ports.");
+    out.status("This checkout now has its own ports, containers and named volumes. That includes");
+    out.status("containers and volumes with a fixed name in a Compose file. Other checkouts keep");
+    out.status("theirs. External volumes and folders outside the checkout are still shared.");
     out.status("Use `fed isolate disable` to return to defaults.\n");
 
     Ok(())
@@ -184,6 +186,7 @@ async fn status(work_dir: &std::path::Path, out: &dyn UserOutput) -> anyhow::Res
                 out.status(&format!("    {:>5}  {}", port, param));
             }
         }
+        out.status("\n  Containers and named volumes belong to this checkout only.");
     } else {
         out.status("  Mode: disabled");
         out.status("\n  Using default ports and shared container names.");
@@ -213,7 +216,7 @@ async fn rotate(
     super::ports::ensure_services_stopped(work_dir, force, out).await?;
 
     // Load config
-    let parser = ConfigParser::new();
+    let parser = ConfigParser::with_work_dir(Some(work_dir.to_path_buf()));
     let resolved_config = if let Some(path) = config_path {
         path
     } else {

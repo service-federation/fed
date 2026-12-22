@@ -236,7 +236,7 @@ async fn load_config(
     config_path: Option<PathBuf>,
     offline: bool,
 ) -> anyhow::Result<fed::Config> {
-    let parser = ConfigParser::new();
+    let parser = ConfigParser::with_work_dir(Some(work_dir.to_path_buf()));
     let path = match config_path {
         Some(p) => p,
         None => {

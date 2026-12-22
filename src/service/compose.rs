@@ -1,4 +1,5 @@
 use super::{BaseService, ServiceManager, Status};
+use crate::compose_import::{ComposePlan, ComposeScope};
 use crate::config::Service as ServiceConfig;
 use crate::docker::runtime;
 use crate::error::{Error, Result};
@@ -6,12 +7,20 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 
 const LOG_CACHE_TTL: Duration = Duration::from_secs(1);
 const HEALTH_CACHE_TTL: Duration = Duration::from_millis(500); // Cache health results (compose ps is expensive)
+/// How long to go on after Compose calls a container unhealthy. A database that
+/// creates its files on the first start often recovers within seconds.
+const UNHEALTHY_GRACE: Duration = Duration::from_secs(10);
+/// Kept free of the startup timeout, so that a slow healthcheck ends in a
+/// warning and not in a failed start.
+const STARTUP_MARGIN: Duration = Duration::from_secs(20);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30); // Bound `compose ps` subprocess
 
 /// Docker Compose command type (v1 or v2)
@@ -87,6 +96,18 @@ pub struct DockerComposeService {
     compose_service: String,
     compose_profiles: Vec<String>,
     compose_imported: bool,
+    compose_plan: Arc<ComposePlan>,
+    ports: Vec<String>,
+    /// The service's named volumes, as `name:target`.
+    volumes: Vec<String>,
+    /// How long `start` waits for the healthcheck in the Compose file.
+    health_timeout: Duration,
+    /// The last start gave up on that healthcheck after this long.
+    unverified_after: Option<Duration>,
+    scope: ComposeScope,
+    /// Volumes this isolated checkout used with an older fed. They hold its data,
+    /// so they stay in use. Known once the service starts.
+    kept_volumes: Vec<String>,
     project_name: String,
     /// Container id captured after `compose up`, so the state tracker can do
     /// real container-liveness checks across processes. Without it a compose
@@ -106,6 +127,7 @@ impl DockerComposeService {
         config: ServiceConfig,
         environment: HashMap<String, String>,
         work_dir: String,
+        scope: ComposeScope,
     ) -> Result<Self> {
         let compose_file = config
             .compose_file
@@ -149,9 +171,20 @@ impl DockerComposeService {
             )));
         }
 
+        // The older per-service form (`compose_file` + `compose_service`) always
+        // runs in the checkout's own project.
+        let scope = match config.compose_imported {
+            true => scope,
+            false => ComposeScope::Checkout,
+        };
+
+        let startup_timeout = config
+            .get_startup_timeout()
+            .unwrap_or(crate::orchestrator::DEFAULT_STARTUP_TIMEOUT);
+
         // Generate project name based on compose file path
         // This ensures services from the same compose file share a project
-        let project_name = Self::get_project_name(&compose_file_path);
+        let project_name = Self::get_project_name(&compose_file_path, &scope);
 
         Ok(Self {
             name: name.clone(),
@@ -160,6 +193,15 @@ impl DockerComposeService {
             compose_service,
             compose_profiles: config.compose_profiles,
             compose_imported: config.compose_imported,
+            compose_plan: config.compose_plan.unwrap_or_default(),
+            ports: config.ports,
+            volumes: config.volumes,
+            health_timeout: startup_timeout
+                .saturating_sub(STARTUP_MARGIN)
+                .max(Duration::from_secs(1)),
+            unverified_after: None,
+            scope,
+            kept_volumes: Vec::new(),
             project_name,
             container_id: None,
             // Initialize with empty cache that's already expired
@@ -190,9 +232,84 @@ impl DockerComposeService {
 
     /// Get project name from hash of compose file path.
     ///
-    /// Format: `fed-{hash}`
-    fn get_project_name(compose_file_path: &Path) -> String {
-        format!("fed-{}", Self::hash_path(compose_file_path))
+    /// Format: `fed-{hash}`, or `fed-{scope}-{hash}` for a throwaway stack. The
+    /// scope comes first because fed finds what a stack left behind by its
+    /// `fed-{scope}-` prefix.
+    fn get_project_name(compose_file_path: &Path, scope: &ComposeScope) -> String {
+        let hash = Self::hash_path(compose_file_path);
+        match scope {
+            ComposeScope::Throwaway(id) => format!("fed-{id}-{hash}"),
+            _ => format!("fed-{hash}"),
+        }
+    }
+
+    /// The override for this service, or `None` when the Compose file can run
+    /// as written.
+    fn override_yaml(&self) -> Option<String> {
+        self.compose_plan.override_yaml(
+            &self.compose_service,
+            &self.ports,
+            &self.base.read().environment,
+            &self.project_name,
+            &self.scope,
+            &self.kept_volumes,
+        )
+    }
+
+    /// Run a command from [`Self::build_base_command`], with the override on
+    /// its stdin. A file would have to be cleaned up after every throwaway
+    /// stack, and two fed processes could write it at once.
+    async fn output(&self, command: tokio::process::Command) -> std::io::Result<Output> {
+        Self::output_with(command, self.override_yaml()).await
+    }
+
+    async fn output_with(
+        mut command: tokio::process::Command,
+        stdin: Option<String>,
+    ) -> std::io::Result<Output> {
+        let Some(yaml) = stdin else {
+            return command.output().await;
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A command that fails early closes its stdin. Its own error
+            // message says more than the broken pipe does.
+            let _ = stdin.write_all(yaml.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    }
+
+    /// Run a command that only looks at the service's containers.
+    ///
+    /// `fed status` and `fed logs` do not resolve parameters, so the file could
+    /// get `{{PORT}}` for a variable and be invalid. Compose finds a project's
+    /// containers by their labels, and for that a stub with the service's name
+    /// does as well as the file.
+    async fn look(&self, args: &[&str]) -> Result<Output> {
+        let resolved = !self
+            .get_environment_vars()
+            .values()
+            .any(|value| value.contains("{{"));
+        let (mut command, stdin) = match resolved {
+            true => (self.build_base_command().await?, self.override_yaml()),
+            false => {
+                let (program, base_args) = ComposeCommand::get().await?.command_and_args();
+                let mut command = tokio::process::Command::new(program);
+                command
+                    .args(base_args)
+                    .args(["-p", &self.project_name, "-f", "-"]);
+                let service = serde_json::json!({ &self.compose_service: { "image": "unused" } });
+                (command, Some(format!("services: {service}\n")))
+            }
+        };
+        command.args(args).arg(&self.compose_service);
+        // A caller may give up on a Docker daemon that hangs.
+        command.kill_on_drop(true);
+        Ok(Self::output_with(command, stdin).await?)
     }
 
     /// Restore status from persisted state. Compose services have no PID; a
@@ -220,6 +337,12 @@ impl DockerComposeService {
             "-p",
             &self.project_name,
         ]);
+        if let Some(user_override) = &self.compose_plan.user_override {
+            command.arg("-f").arg(user_override);
+        }
+        if self.override_yaml().is_some() {
+            command.args(["-f", "-"]);
+        }
 
         for profile in &self.compose_profiles {
             command.args(["--profile", profile]);
@@ -239,16 +362,44 @@ impl DockerComposeService {
         base.environment.clone()
     }
 
+    /// Whether the healthcheck in the Compose file passes at the moment.
+    async fn passes_own_healthcheck(&self) -> Result<bool> {
+        let containers = self.containers(&[]).await?;
+        Ok(containers.iter().any(|c| c["Health"] == "healthy"))
+    }
+
+    /// The service's containers as `compose ps` describes them.
+    async fn containers(&self, options: &[&str]) -> Result<Vec<serde_json::Value>> {
+        let args = [&["ps"], options, &["--format", "json"]].concat();
+        let output = self.look(&args).await?;
+        if !output.status.success() {
+            return Err(Error::DockerCompose(format!(
+                "compose ps for '{}' failed: {}",
+                self.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        // One object per line, or one array, depending on the Compose version.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(serde_json::Deserializer::from_str(&stdout)
+            .into_iter::<serde_json::Value>()
+            .filter_map(|value| value.ok())
+            .flat_map(|value| match value {
+                serde_json::Value::Array(containers) => containers,
+                container => vec![container],
+            })
+            .collect())
+    }
+
     /// The actual health check: `compose ps` and parse container state.
     async fn check_health_uncached(&self) -> Result<bool> {
-        let mut command = self.build_base_command().await?;
-        command.args(["ps", "--format", "json", &self.compose_service]);
-
+        if self.compose_plan.one_shot {
+            return Ok(self.exit_code().await? == Some(0));
+        }
         // Bound the subprocess: a hung docker daemon must not wedge callers
-        // (the TUI refresh loop polls this) indefinitely. kill_on_drop so the
-        // timed-out `compose ps` dies instead of leaking.
-        command.kill_on_drop(true);
-        let output = match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, command.output()).await {
+        // (the TUI refresh loop polls this) indefinitely.
+        let look = self.look(&["ps", "--format", "json"]);
+        let output = match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, look).await {
             Ok(result) => result?,
             Err(_) => {
                 return Err(Error::DockerCompose(format!(
@@ -304,13 +455,54 @@ impl DockerComposeService {
         Ok(stdout.contains("running") || stdout.contains("Up"))
     }
 
+    /// Exit code of the service's container, or `None` when it has not run or has
+    /// not finished.
+    async fn exit_code(&self) -> Result<Option<i64>> {
+        let containers = self.containers(&["-a"]).await?;
+        Ok(containers
+            .iter()
+            .filter(|c| c["State"] == "exited")
+            .find_map(|c| c["ExitCode"].as_i64()))
+    }
+
+    /// Wait until a one-shot service's container exits, and fail with the end
+    /// of its output when the exit code is not zero.
+    async fn wait_until_finished(&self) -> Result<()> {
+        let code = loop {
+            if let Some(code) = self.exit_code().await? {
+                break code;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        if code == 0 {
+            return Ok(());
+        }
+        let mut command = self.build_base_command().await?;
+        command.args([
+            "logs",
+            "--no-log-prefix",
+            "--tail",
+            "20",
+            &self.compose_service,
+        ]);
+        let output = self.output(command).await?;
+        Err(Error::ServiceStartFailed(
+            self.name.clone(),
+            format!(
+                "exited with code {code}\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ))
+    }
+
     /// Remove project-level resources only after every Compose container in
     /// the project is gone. This keeps sibling services intact while still
     /// cleaning the network after the last managed service stops.
     async fn cleanup_project_if_empty(&self) -> Result<()> {
         let mut ps = self.build_base_command().await?;
         ps.args(["ps", "-q"]);
-        let output = ps.output().await?;
+        let output = self.output(ps).await?;
         if !output.status.success() {
             return Err(Error::DockerCompose(format!(
                 "could not verify whether Compose project '{}' is empty: {}",
@@ -324,7 +516,7 @@ impl DockerComposeService {
 
         let mut down = self.build_base_command().await?;
         down.args(["down", "--remove-orphans"]);
-        let output = down.output().await?;
+        let output = self.output(down).await?;
         if !output.status.success() {
             return Err(Error::DockerCompose(format!(
                 "could not clean empty Compose project '{}': {}",
@@ -348,12 +540,40 @@ impl ServiceManager for DockerComposeService {
         }
         self.clear_health_cache().await;
 
+        let work_dir = PathBuf::from(&self.base.read().work_dir);
+        if let ComposeScope::Isolated(id) = &self.scope
+            && crate::state::StateTracker::isolated_by_older_fed(&work_dir, id)?
+        {
+            let docker = crate::docker::DockerClient::new();
+            let existing = docker.list_volumes(&[]).await?;
+            let mut kept = self
+                .compose_plan
+                .compose_volumes(&self.project_name, &self.volumes);
+            kept.retain(|volume| existing.contains(&volume.name));
+            for volume in kept.iter().filter(|volume| volume.shared) {
+                tracing::warn!(
+                    "'{}' still uses the volume '{}', which other checkouts may use too, because an \
+                     older fed isolated this checkout. `fed isolate rotate` gives it an empty volume \
+                     of its own.",
+                    self.name,
+                    volume.name
+                );
+            }
+            self.kept_volumes = kept.into_iter().map(|volume| volume.key).collect();
+        }
+
         let mut command = self.build_base_command().await?;
 
         // Add up command with detached mode
         command.arg("up").arg("-d");
         if self.compose_imported {
             command.arg("--no-deps");
+        }
+        let waits = self.compose_plan.has_healthcheck && !self.compose_plan.one_shot;
+        if waits {
+            // Dependents may connect at once, so running is not enough.
+            command.arg("--wait");
+            command.kill_on_drop(true);
         }
 
         // Add environment variables via command environment (not -e flag)
@@ -371,17 +591,42 @@ impl ServiceManager for DockerComposeService {
         // Execute command
         let service_name = self.name.clone();
         let compose_service = self.compose_service.clone();
-        let output = command.output().await.map_err(|e| {
-            let mut base = self.base.write();
-            base.set_status(Status::Failing);
-            Error::ServiceStartFailed(service_name.clone(), e.to_string())
-        })?;
+        let started = Instant::now();
+        self.unverified_after = None;
+        let limit = match waits {
+            true => self.health_timeout,
+            false => Duration::MAX,
+        };
+        let output = match tokio::time::timeout(limit, self.output(command)).await {
+            Ok(output) => Some(output.map_err(|e| {
+                self.base.write().set_status(Status::Failing);
+                Error::ServiceStartFailed(service_name.clone(), e.to_string())
+            })?),
+            Err(_) => None,
+        };
+        let failed = output.as_ref().is_none_or(|o| !o.status.success());
+        // A container that runs without passing its healthcheck gets a warning,
+        // like every other fed service.
+        let runs_anyway = waits && failed && self.check_health_uncached().await?;
+        if runs_anyway {
+            let deadline = Instant::now() + UNHEALTHY_GRACE;
+            while !self.passes_own_healthcheck().await? {
+                if Instant::now() >= deadline {
+                    self.unverified_after = Some(started.elapsed());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
 
-        if !output.status.success() {
+        if failed && !runs_anyway {
             let error_msg = {
                 let mut base = self.base.write();
                 base.set_status(Status::Failing);
-                let error = String::from_utf8_lossy(&output.stderr);
+                let error = match &output {
+                    Some(output) => String::from_utf8_lossy(&output.stderr),
+                    None => format!("did not start within {:?}", self.health_timeout).into(),
+                };
 
                 // Provide more context for common errors
                 if error.contains("no such service")
@@ -393,10 +638,10 @@ impl ServiceManager for DockerComposeService {
                     )
                 } else if error.contains("Cannot connect to the Docker daemon") {
                     format!("Docker daemon not running. Error: {}", error)
-                } else if error.contains("network") {
-                    format!("Network error starting service. Error: {}", error)
                 } else if error.contains("port") && error.contains("already allocated") {
                     format!("Port conflict - port already in use. Error: {}", error)
+                } else if error.contains("network") {
+                    format!("Network error starting service. Error: {}", error)
                 } else {
                     error.to_string()
                 }
@@ -407,16 +652,25 @@ impl ServiceManager for DockerComposeService {
             // healthy sibling services backed by the same Compose file.
             let mut cleanup_cmd = self.build_base_command().await?;
             cleanup_cmd.args(["rm", "-f", "-s", &self.compose_service]);
-            let _ = cleanup_cmd.output().await; // Best effort cleanup
+            let _ = self.output(cleanup_cmd).await; // Best effort cleanup
 
             return Err(Error::ServiceStartFailed(service_name, error_msg));
+        }
+
+        if self.compose_plan.one_shot {
+            let finished = self.wait_until_finished().await;
+            self.base.write().set_status(match finished {
+                Ok(()) => Status::Completed,
+                Err(_) => Status::Failing,
+            });
+            return finished;
         }
 
         // Capture the container id for cross-process liveness checks (see the
         // field doc). Best effort: a miss leaves the pre-fix behavior.
         let mut ps_cmd = self.build_base_command().await?;
         ps_cmd.args(["ps", "-q", &self.compose_service]);
-        if let Ok(out) = ps_cmd.output().await
+        if let Ok(out) = self.output(ps_cmd).await
             && out.status.success()
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -428,7 +682,11 @@ impl ServiceManager for DockerComposeService {
 
         {
             let mut base = self.base.write();
-            base.set_status(Status::Running);
+            let verified = waits && self.unverified_after.is_none();
+            base.set_status(match verified {
+                true => Status::Healthy,
+                false => Status::Running,
+            });
         }
 
         Ok(())
@@ -465,9 +723,14 @@ impl ServiceManager for DockerComposeService {
         // intentionally share one Compose project, so project-wide `down`
         // would destroy their healthy siblings.
         let mut command = self.build_base_command().await?;
-        command.args(["rm", "-f", "-s", &self.compose_service]);
+        command.args(["rm", "-f", "-s"]);
+        if matches!(self.scope, ComposeScope::Throwaway(_)) {
+            // Nothing in a throwaway stack is kept, anonymous volumes included.
+            command.arg("-v");
+        }
+        command.arg(&self.compose_service);
 
-        let output = command.output().await?;
+        let output = self.output(command).await?;
         if !output.status.success() {
             self.base.write().set_status(Status::Failing);
             return Err(Error::DockerCompose(format!(
@@ -511,7 +774,7 @@ impl ServiceManager for DockerComposeService {
         let mut command = self.build_base_command().await?;
         command.args(["kill", &self.compose_service]);
 
-        let output = command.output().await?;
+        let output = self.output(command).await?;
         if !output.status.success() {
             return Err(Error::DockerCompose(format!(
                 "could not kill Compose service '{}': {}",
@@ -521,6 +784,12 @@ impl ServiceManager for DockerComposeService {
         }
 
         self.stop().await
+    }
+
+    /// The usual container that creates a bucket or seeds a database, which
+    /// others only wait for to have started.
+    async fn finished(&self) -> bool {
+        self.compose_imported && matches!(self.exit_code().await, Ok(Some(0)))
     }
 
     async fn health(&self) -> Result<bool> {
@@ -551,8 +820,23 @@ impl ServiceManager for DockerComposeService {
         }
     }
 
+    fn unverified_after(&self) -> Option<Duration> {
+        self.unverified_after
+    }
+
     fn get_container_id(&self) -> Option<String> {
         self.container_id.clone()
+    }
+
+    async fn get_port_mappings(&self) -> HashMap<String, String> {
+        match &self.container_id {
+            Some(id) => {
+                crate::docker::DockerClient::new()
+                    .inspect_ports(id, HEALTH_CHECK_TIMEOUT)
+                    .await
+            }
+            None => HashMap::new(),
+        }
     }
 
     fn name(&self) -> &str {
@@ -572,14 +856,8 @@ impl ServiceManager for DockerComposeService {
             }
         }
 
-        let mut command = self.build_base_command().await?;
-        command.arg("logs");
-
         // Always fetch a reasonable number of logs for caching
-        command.args(["--tail", "200"]);
-        command.arg(&self.compose_service);
-
-        let output = command.output().await?;
+        let output = self.look(&["logs", "--tail", "200"]).await?;
 
         if !output.status.success() {
             return Ok(Vec::new());

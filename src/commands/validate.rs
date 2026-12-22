@@ -57,7 +57,7 @@ pub async fn run_validate(
     profiles: &[String],
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
-    let parser = ConfigParser::new();
+    let parser = ConfigParser::with_work_dir(workdir.clone());
     let config_path = if let Some(path) = config_path {
         path
     } else {

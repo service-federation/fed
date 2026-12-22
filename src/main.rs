@@ -411,7 +411,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     // ── Load config ─────────────────────────────────────────────────
-    let parser = ConfigParser::new();
+    let parser = ConfigParser::with_work_dir(cli.workdir.clone());
     let config_path = if let Some(path) = cli.config.clone() {
         path
     } else {

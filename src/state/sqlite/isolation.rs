@@ -29,6 +29,12 @@ impl SqliteStateTracker {
                          ON CONFLICT(key) DO UPDATE SET value = ?1, updated_at = datetime('now')",
                         rusqlite::params![&id],
                     )?;
+                    // See `isolated_by_older_fed`.
+                    tx.execute(
+                        "INSERT INTO project_settings (key, value, updated_at) VALUES ('isolation_scopes_compose', ?1, datetime('now'))
+                         ON CONFLICT(key) DO UPDATE SET value = ?1, updated_at = datetime('now')",
+                        rusqlite::params![&id],
+                    )?;
                 } else {
                     tx.execute(
                         "DELETE FROM project_settings WHERE key = 'isolation_id'",
@@ -74,6 +80,30 @@ impl SqliteStateTracker {
             }
             _ => (false, None),
         }
+    }
+
+    /// Whether a fed before 8.4.0 gave this checkout its isolation id. Such a
+    /// fed left the volumes of Compose services under the name Compose gives
+    /// them, so that is where the checkout's data is.
+    pub fn isolated_by_older_fed(work_dir: &std::path::Path, isolation_id: &str) -> Result<bool> {
+        let db_path = work_dir.join(".fed").join("lock.db");
+        if !db_path.exists() {
+            return Ok(false);
+        }
+        let marked = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM project_settings WHERE key = 'isolation_scopes_compose'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .map_err(|e| Error::Filesystem(format!("reading {}: {e}", db_path.display())))?;
+        Ok(marked.as_deref() != Some(isolation_id))
     }
 
     /// Clear isolation mode entirely.

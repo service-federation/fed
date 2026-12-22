@@ -354,6 +354,7 @@ impl<'a> ScriptRunner<'a> {
         // collide with (or kill) the parent's running containers.
         let isolation_id = format!("iso-{:08x}", rand::random::<u32>());
         child_orchestrator.set_isolation_id(isolation_id.clone());
+        child_orchestrator.throwaway = true;
 
         // Claim the scope before the first container exists. The run holds a
         // lock for as long as this process lives, which is how `fed prune` and

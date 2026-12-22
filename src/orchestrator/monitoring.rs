@@ -403,6 +403,27 @@ pub fn supervised_service_names(config: &Config) -> HashSet<String> {
     scope
 }
 
+/// Drop the services that no longer run because their work is done. A service
+/// with a `restart:` is meant to keep running, so for that one an exit counts.
+async fn ignore_finished_services(results: &mut Vec<HealthCheckResult>, config: &Config) {
+    let mut finished = HashSet::new();
+    for result in results.iter() {
+        let restarts = config
+            .services
+            .get(&result.name)
+            .and_then(|service| service.restart.clone())
+            .is_some_and(|policy| !matches!(policy, RestartPolicy::No));
+        if result.is_healthy == Some(false)
+            && !result.alive
+            && !restarts
+            && result.manager.lock().await.finished().await
+        {
+            finished.insert(result.name.clone());
+        }
+    }
+    results.retain(|result| !finished.contains(&result.name));
+}
+
 /// Classify health results into healthy and unhealthy services.
 ///
 /// Returns:
@@ -680,6 +701,8 @@ async fn execute_health_check_cycle(
             }
         }
     }
+
+    ignore_finished_services(&mut health_results, config).await;
 
     // Classify results
     let (healthy_names, unhealthy) = classify_health_results(health_results);
