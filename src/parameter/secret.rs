@@ -198,6 +198,8 @@ pub fn analyze_secrets(
 /// Generated secrets are alphanumeric, but vault-sourced values can be anything —
 /// PEM keys, values with spaces, `#`, or newlines. Anything outside a conservative
 /// safe set is double-quoted with escapes, which `dotenvy` parses back exactly.
+/// `$` is escaped because dotenvy expands variables inside double quotes, and a
+/// carriage return is written as itself because dotenvy rejects `\r`.
 pub fn encode_env_value(value: &str) -> String {
     let safe = !value.is_empty()
         && value
@@ -213,7 +215,7 @@ pub fn encode_env_value(value: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
+            '$' => out.push_str("\\$"),
             _ => out.push(c),
         }
     }
@@ -427,11 +429,41 @@ pub fn load_cache_values_and_stamps(
     let Ok(content) = std::fs::read_to_string(path) else {
         return (HashMap::new(), HashMap::new());
     };
-    let values: HashMap<String, String> = dotenvy::from_read_iter(content.as_bytes())
-        .filter_map(|r| r.ok())
-        .collect();
+    let upgraded: Vec<String> = content.split('\n').map(upgrade_cache_line).collect();
+    let values: HashMap<String, String> =
+        dotenvy::from_read_iter(upgraded.join("\n").as_bytes())
+            .filter_map(|r| r.ok())
+            .collect();
     let stamps = parse_cache_stamps(&content);
     (values, stamps)
+}
+
+/// fed 8.4 and earlier left `$` unescaped in the cache and wrote a carriage
+/// return as `\r`, so dotenvy expanded the first and rejected the second.
+/// Rewrite such a line into what [`encode_env_value`] writes now, so it reads
+/// back as the value the vault sent. A current line comes out unchanged.
+///
+/// Only for the cache, which holds copies of vault values. The generated
+/// secrets file is read as before: the value fed handed to services from an old
+/// line is what a database may have been created with.
+fn upgrade_cache_line(line: &str) -> String {
+    let Some((key, quoted)) = line.split_once("=\"") else {
+        return line.to_string();
+    };
+    let mut out = format!("{key}=\"");
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('r') => out.push('\r'),
+                Some(escaped) => out.extend(['\\', escaped]),
+                None => out.push('\\'),
+            },
+            '$' => out.push_str("\\$"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Parse `# fetched-at <NAME> <unix-seconds>` comment lines from an already-read
@@ -986,6 +1018,122 @@ mod env_encoding_tests {
             encode_env_value("postgres://host:5432/db"),
             "postgres://host:5432/db"
         );
+    }
+
+    /// Every string of up to four characters that dotenvy treats specially,
+    /// plus longer values that look like real secrets.
+    fn awkward_values() -> Vec<String> {
+        const ALPHABET: &[&str] = &[
+            "a", "1", "_", "é", " ", "\t", "\n", "\r", "$", "{", "}", "\"", "'", "\\", "#", "=",
+        ];
+        let mut values = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..4 {
+            let end = values.len();
+            for i in start..end {
+                for c in ALPHABET {
+                    values.push(format!("{}{c}", values[i]));
+                }
+            }
+            start = end;
+        }
+        values.extend(
+            [
+                "$2b$12$abcdefgh.ijk",
+                "pa$word",
+                "abc$",
+                "p@ss${HOME}x",
+                "r$HOME!",
+                "${unterminated",
+                "\\$HOME",
+                "line1\r\nline2\r\n",
+                "trailing space ",
+                "trailing return\r",
+            ]
+            .map(String::from),
+        );
+        values
+    }
+
+    #[test]
+    fn every_awkward_value_roundtrips_through_the_env_file_and_the_cache() {
+        let values = awkward_values();
+        let pairs: Vec<(String, String)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("K{i}"), v.clone()))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+
+        let env = dir.path().join("secrets.generated.env");
+        write_env_file(&env, &pairs).unwrap();
+        let loaded = load_existing_env(&env);
+
+        let cache = dir.path().join("secrets.cache.env");
+        let entries: HashMap<String, CacheEntry> = pairs
+            .iter()
+            .map(|(k, v)| {
+                let entry = CacheEntry {
+                    value: v.clone(),
+                    fetched_at: None,
+                };
+                (k.clone(), entry)
+            })
+            .collect();
+        write_cache_file(&cache, &entries).unwrap();
+        let (cached, _) = load_cache_values_and_stamps(&cache);
+
+        for (k, v) in &pairs {
+            assert_eq!(loaded.get(k), Some(v), "generated file, {v:?}");
+            assert_eq!(cached.get(k), Some(v), "cache, {v:?}");
+        }
+    }
+
+    /// The lines fed 8.4 wrote for `pa$word`, `p@ss${HOME}x`, `abc$` and a
+    /// CRLF value. The cache is a copy of the vault, so it must give the vault's
+    /// value back.
+    #[test]
+    fn a_cache_written_by_fed_8_4_reads_back_as_the_vault_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("secrets.cache.env");
+        std::fs::write(
+            &cache,
+            "# fetched-at A 1721000000\nA=\"pa$word\"\nB=\"p@ss${HOME}x\"\nC=\"abc$\"\n\
+             D=\"a\\r\\nb\"\nE=\"back\\\\$slash\"\n",
+        )
+        .unwrap();
+
+        let (values, stamps) = load_cache_values_and_stamps(&cache);
+
+        let expected = [
+            ("A", "pa$word"),
+            ("B", "p@ss${HOME}x"),
+            ("C", "abc$"),
+            ("D", "a\r\nb"),
+            ("E", "back\\$slash"),
+        ];
+        for (name, value) in expected {
+            assert_eq!(values.get(name).map(String::as_str), Some(value), "{name}");
+        }
+        assert_eq!(stamps.get("A"), Some(&1_721_000_000));
+    }
+
+    /// fed 8.4 handed services what dotenvy made of an unescaped line, and a
+    /// database may have been created with that. Upgrading must not change it,
+    /// also when another secret is written to the same file.
+    #[test]
+    fn a_generated_line_written_by_fed_8_4_keeps_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("secrets.generated.env");
+        std::fs::write(&env, "HASH=\"$2b$12$abcdefgh.ijk\"\n").unwrap();
+        let before = load_existing_env(&env);
+        assert_ne!(before["HASH"], "$2b$12$abcdefgh.ijk");
+
+        write_env_file(&env, &[("OTHER".to_string(), "x$y".to_string())]).unwrap();
+
+        let after = load_existing_env(&env);
+        assert_eq!(after["HASH"], before["HASH"]);
+        assert_eq!(after["OTHER"], "x$y");
     }
 
     #[test]
