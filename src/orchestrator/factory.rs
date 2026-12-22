@@ -466,7 +466,9 @@ impl Orchestrator {
                             | crate::service::Status::Healthy
                             | crate::service::Status::Failing
                     )
-                    && manager.health().await.unwrap_or(false)
+                    // An error means Docker could not say. The container may
+                    // well be running, so stop has to try it and report.
+                    && manager.health().await.unwrap_or(true)
                     && let Some(compose) =
                         manager.as_any_mut().downcast_mut::<DockerComposeService>()
                 {
@@ -618,8 +620,10 @@ impl Orchestrator {
         container_id: &str,
     ) -> Option<bool> {
         if let Some(docker_service) = manager.as_any_mut().downcast_mut::<DockerService>() {
-            // Verify the container still exists before restoring
-            if Self::is_container_running(container_id) {
+            // Verify the container still exists before restoring. Only an
+            // answer from Docker says that it is gone.
+            if Self::is_container_running(container_id) || !crate::docker::is_daemon_healthy_sync()
+            {
                 tracing::debug!(
                     "Restoring container ID {} for service '{}'",
                     container_id,
