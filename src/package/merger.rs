@@ -341,6 +341,9 @@ impl ServiceMerger {
         local.tty |= base.tty;
         local.expose |= base.expose;
         local.compose_imported |= base.compose_imported;
+        if local.compose_plan.is_none() {
+            local.compose_plan = base.compose_plan.clone();
+        }
 
         // 2. Collections: union, local's entries win on conflicts — unless
         // `local` wrote the key as explicitly empty, which means "none" and

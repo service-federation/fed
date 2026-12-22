@@ -130,6 +130,9 @@ pub struct Orchestrator {
     /// Built by [`Orchestrator::new_ephemeral`]: an in-memory state tracker that
     /// owns no checkout stack, so `initialize` must not register one.
     ephemeral: bool,
+    /// The stack of one `isolated: true` script run. Everything it creates is
+    /// removed when the run ends.
+    pub(super) throwaway: bool,
     /// Names of services whose start THIS orchestrator instance owns: it won
     /// the cross-process registration race (or ran a oneshot's hooks). The
     /// failure-path [`Orchestrator::cleanup`] scopes its teardown to this set
@@ -199,6 +202,7 @@ impl Orchestrator {
             randomize_ports: false,
             isolation_id: None,
             ephemeral: false,
+            throwaway: false,
             owned_services: std::sync::Mutex::new(std::collections::HashSet::new()),
             foreground: None,
         })
@@ -237,6 +241,7 @@ impl Orchestrator {
             randomize_ports: false,
             isolation_id: None,
             ephemeral: true,
+            throwaway: false,
             owned_services: std::sync::Mutex::new(std::collections::HashSet::new()),
             foreground: None,
         })
@@ -277,6 +282,7 @@ impl Orchestrator {
             randomize_ports: false,
             isolation_id: None,
             ephemeral: false,
+            throwaway: false,
             owned_services: std::sync::Mutex::new(std::collections::HashSet::new()),
             foreground: None,
         })
@@ -778,7 +784,7 @@ impl Orchestrator {
                 continue;
             }
 
-            let service_name = service_id.split('/').next_back().unwrap_or(service_id);
+            let service_name = self.service_name_of(service_id);
             let restart_policy = self
                 .config
                 .services
@@ -939,6 +945,8 @@ impl Orchestrator {
         // Scope the built-in FED_PROJECT_ID to the active isolation session (if any).
         self.resolver.set_isolation_id(self.isolation_id.clone());
 
+        crate::compose_import::expand(&mut self.config, &self.work_dir)?;
+
         // Resolve parameters and expand external dependencies.
         self.resolver.resolve_parameters(&mut self.config)?;
         let expander =
@@ -947,8 +955,7 @@ impl Orchestrator {
 
         // Resolve templates in full config.
         self.resolver.set_work_dir(&self.work_dir);
-        let resolved = self.resolver.resolve_config(&self.config)?;
-        self.config = crate::compose_import::expand(resolved, &self.work_dir).await?;
+        self.config = self.resolver.resolve_config(&self.config)?;
 
         // Apply profile filtering (same semantics as full initialize).
         let active_profiles = &self.active_profiles;
@@ -1049,6 +1056,10 @@ impl Orchestrator {
         // - Otherwise → SqlitePortStore (reads/writes persisted_ports table)
         self.configure_port_store(false).await;
 
+        // Usually done while the config was loaded. This covers a work dir other
+        // than the config's directory, and configs built in code.
+        crate::compose_import::expand(&mut self.config, &self.work_dir)?;
+
         // First pass: resolve parent parameters only (not services yet)
         // This allows us to use resolved parameter values when expanding external services
         self.resolver.resolve_parameters(&mut self.config)?;
@@ -1062,8 +1073,7 @@ impl Orchestrator {
         self.resolver.set_work_dir(&self.work_dir);
 
         // Second pass: full config resolution including external services
-        let resolved = self.resolver.resolve_config(&self.config)?;
-        self.config = crate::compose_import::expand(resolved, &self.work_dir).await?;
+        self.config = self.resolver.resolve_config(&self.config)?;
 
         // Track allocated ports in state
         for port in self.resolver.get_allocated_ports() {
@@ -1642,7 +1652,13 @@ impl Orchestrator {
             };
             tracker.set_desired_state(name, desired).await?;
 
-            tracker.update_service_status(name, Status::Running).await?;
+            // A Compose service with a healthcheck is healthy by now, and a
+            // one-shot one has finished.
+            let status = match manager_arc.lock().await.status() {
+                status @ (Status::Completed | Status::Healthy) => status,
+                _ => Status::Running,
+            };
+            tracker.update_service_status(name, status).await?;
 
             // Save while holding the write lock to ensure atomicity
             tracker.save().await?;
@@ -1665,9 +1681,20 @@ impl Orchestrator {
         // during startup rather than appearing as "Running" when they're actually dead.
         // A timeout with the process still alive is non-fatal and surfaces as
         // `StartHealth::TimedOut` in the returned outcome.
-        self.await_healthcheck(name, &manager_arc)
+        let health = self
+            .await_healthcheck(name, &manager_arc)
             .instrument(tracing::info_span!("await_healthcheck"))
-            .await
+            .await?;
+        if health != StartHealth::Unchecked {
+            return Ok(health);
+        }
+        // Without a `healthcheck:` in fed.yaml, one in the Compose file counts.
+        let manager = manager_arc.lock().await;
+        Ok(match (manager.unverified_after(), manager.status()) {
+            (Some(timeout), _) => StartHealth::TimedOut { timeout },
+            (None, Status::Healthy) => StartHealth::Healthy,
+            _ => StartHealth::Unchecked,
+        })
     }
 
     /// Wait for a concurrent start of `name` (which won the registration

@@ -415,6 +415,19 @@ pub trait ServiceManager: Send + Sync {
     /// status of their own (external, oneshot) keep the no-op default.
     fn mark_healthy(&self) {}
 
+    /// How long `start` waited for a healthcheck of the service's own that did
+    /// not pass, although the service runs. fed's `healthcheck:` is not meant
+    /// here: the orchestrator polls that one itself.
+    fn unverified_after(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Whether the service did its work and exited, so it is not a failure that
+    /// it no longer runs.
+    async fn finished(&self) -> bool {
+        false
+    }
+
     /// Get the service name/identifier.
     fn name(&self) -> &str;
 

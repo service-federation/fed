@@ -13,13 +13,18 @@
 //! and `&mut orchestrator.resolver` (mutable) at the same time. Free functions
 //! that take individual fields sidestep this borrow conflict.
 
+use crate::config::ServiceType;
+use crate::docker::DockerClient;
 use crate::parameter::Resolver;
 use crate::service::Status;
 use crate::state::StateTracker;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::RwLock;
+
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Collect ports owned by running managed services so the resolver can
 /// avoid re-allocating them.
@@ -63,6 +68,17 @@ pub(super) async fn collect_managed_ports(
             has_live_service = true;
             for &port in svc.port_allocations.values() {
                 managed_ports.insert(port);
+            }
+            // A fed that did not manage Compose ports yet may have started this
+            // container, and then only Docker knows which ports it holds.
+            if svc.service_type == ServiceType::DockerCompose
+                && svc.port_allocations.is_empty()
+                && let Some(container) = &svc.container_id
+            {
+                let published = DockerClient::new()
+                    .inspect_ports(container, INSPECT_TIMEOUT)
+                    .await;
+                managed_ports.extend(published.values().filter_map(|p| p.parse::<u16>().ok()));
             }
         }
     }

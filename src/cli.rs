@@ -258,7 +258,7 @@ pub enum Commands {
     #[command(subcommand)]
     Docker(DockerCommands),
 
-    /// Manage project isolation (ports + containers)
+    /// Give this checkout its own ports, containers and named volumes
     #[command(subcommand)]
     Isolate(IsolateCommands),
 
@@ -605,7 +605,7 @@ pub enum WorkspaceCommands {
 
 #[derive(Subcommand)]
 pub enum IsolateCommands {
-    /// Enable isolation mode (randomize ports + unique container names)
+    /// Give this checkout its own ports, containers and named volumes (also those a Compose file names)
     Enable {
         /// Skip confirmation, auto-stop running services
         #[arg(long, short)]

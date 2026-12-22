@@ -3,11 +3,20 @@ use crate::error::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub struct Parser;
+#[derive(Default)]
+pub struct Parser {
+    /// Where `compose:` paths start when it is not the config's directory.
+    work_dir: Option<PathBuf>,
+}
 
 impl Parser {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Resolve `compose:` paths from the directory given with `-w`, if any.
+    pub fn with_work_dir(work_dir: Option<PathBuf>) -> Self {
+        Self { work_dir }
     }
 
     /// Find config file starting from current directory
@@ -35,9 +44,16 @@ impl Parser {
             return Self::find_config_in_dir_inner(parent, origin);
         }
 
+        let hint = match crate::compose_import::file_in_dir(origin) {
+            Some(file) => format!(
+                "Create one from {} with `fed init`",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "Create one with `fed init`".to_string(),
+        };
         Err(Error::Config(format!(
             "Could not find fed.yaml in '{}' or any parent directory.\n\
-             Create one with `fed init` or specify a path with `fed -c <path>`",
+             {hint} or specify a path with `fed -c <path>`",
             origin.display()
         )))
     }
@@ -49,8 +65,9 @@ impl Parser {
     /// ([`Self::load_config_with_packages_offline`]); this path is for
     /// package-free configs and for callers that only need the local view.
     pub fn load_config<P: AsRef<Path>>(&self, path: P) -> Result<Config> {
-        let mut config = self.load_config_pre_packages(path)?;
+        let mut config = self.load_config_pre_packages(path.as_ref())?;
         crate::config::defaults::apply(&mut config)?;
+        self.expand_compose(&mut config, path.as_ref())?;
         Ok(config)
     }
 
@@ -99,6 +116,7 @@ impl Parser {
         // If there are no packages, there is nothing further to resolve.
         if config.packages.is_empty() {
             crate::config::defaults::apply(&mut config)?;
+            self.expand_compose(&mut config, path.as_ref())?;
             return Ok(config);
         }
 
@@ -117,8 +135,17 @@ impl Parser {
         // Every `extends:` is resolved now, so the defaults can fill what is
         // still unset without displacing a more specific package value.
         crate::config::defaults::apply(&mut config)?;
+        self.expand_compose(&mut config, path.as_ref())?;
 
         Ok(config)
+    }
+
+    /// Runs after `defaults:`, which describe fed's own services and not the
+    /// ones a Compose file already defines.
+    fn expand_compose(&self, config: &mut Config, path: &Path) -> Result<()> {
+        let config_dir = path.parent().unwrap_or(Path::new(""));
+        let work_dir = self.work_dir.as_deref().unwrap_or(config_dir);
+        crate::compose_import::expand_at_load(config, work_dir)
     }
 
     /// Parse config from YAML string
@@ -256,12 +283,6 @@ fn scan_legacy_spellings(doc: &serde_yaml::Value) -> Vec<LegacyKeyUsage> {
         }
     }
     out
-}
-
-impl Default for Parser {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]

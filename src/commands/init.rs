@@ -1,4 +1,6 @@
 use crate::output::UserOutput;
+use fed::config::{ComposeImport, Config};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const TEMPLATE: &str = r#"# fed.yaml — your repository's runnable dev stack.
@@ -94,12 +96,124 @@ scripts:
 # See https://www.service-federation.com/docs/configuration/
 "#;
 
+/// A `fed.yaml` that runs the services of an existing Compose file.
+fn from_compose(compose_file: &Path) -> anyhow::Result<String> {
+    let name = compose_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut config = Config {
+        compose: vec![ComposeImport::File(format!("./{name}"))],
+        ..Default::default()
+    };
+    let dir = compose_file.parent().unwrap_or(Path::new("."));
+    fed::compose_import::expand(&mut config, dir)?;
+
+    let needed: BTreeSet<&str> = config
+        .services
+        .values()
+        .flat_map(|service| &service.depends_on)
+        .map(|dependency| dependency.service_name())
+        .collect();
+    // Starting these starts the rest.
+    let mut entrypoints: Vec<&str> = config
+        .services
+        .keys()
+        .map(String::as_str)
+        .filter(|service| !needed.contains(service))
+        .collect();
+    entrypoints.sort_unstable();
+    let mut ports: Vec<(&str, String)> = config
+        .parameters
+        .iter()
+        .filter_map(|(name, parameter)| {
+            let port = parameter.default.as_ref()?.as_u64()?;
+            Some((name.as_str(), port.to_string()))
+        })
+        .collect();
+    ports.sort_unstable();
+
+    let mut yaml = format!(
+        "# Runs the services in {name} together with the programs you run outside Docker.\n\
+         # fed never changes {name}, and `docker compose up` keeps working.\n\
+         # Full reference: https://www.service-federation.com/docs/\n\n\
+         compose: [./{name}]\n"
+    );
+    if !ports.is_empty() {
+        yaml.push_str(&format!(
+            "\n# The ports {name} publishes. A second checkout gets its own after\n\
+             # `fed isolate enable`, so write {{{{{}}}}} instead of the number.\n",
+            ports[0].0
+        ));
+        for (parameter, port) in &ports {
+            yaml.push_str(&format!("#   {{{{{parameter}}}}} is {port} here\n"));
+        }
+    }
+    // The service with the repo's own code is the one to run outside Docker.
+    let own = config
+        .services
+        .iter()
+        .filter(|(_, service)| {
+            let plan = service.compose_plan.as_ref();
+            plan.is_some_and(|plan| plan.builds && !plan.one_shot)
+        })
+        .min_by_key(|(name, service)| (service.ports.is_empty(), *name));
+    if let Some((service, own)) = own {
+        yaml.push_str(&format!(
+            "\n# To run a service outside Docker, say how. It replaces the container and still\n\
+             # waits for what the container waits for.\n\
+             # services:\n#   {service}:\n#     process: npm run dev\n"
+        ));
+        let parameter = own.ports.iter().find_map(|port| {
+            let (_, rest) = port.split_once("{{")?;
+            Some(rest.split_once("}}")?.0)
+        });
+        if let Some(parameter) = parameter {
+            yaml.push_str(&format!(
+                "#     environment:\n#       PORT: '{{{{{parameter}}}}}'\n"
+            ));
+        }
+    } else {
+        yaml.push_str(&format!(
+            "\n# A program that runs outside Docker, next to the containers.\n\
+             # services:\n#   api:\n#     process: npm run dev\n#     depends_on: [{}]\n",
+            entrypoints.join(", ")
+        ));
+        if let Some((parameter, _)) = ports.first() {
+            yaml.push_str(&format!(
+                "#     environment:\n#       SERVICE_URL: 'http://localhost:{{{{{parameter}}}}}'\n"
+            ));
+        }
+    }
+    yaml.push_str("\n# What `fed start` starts, along with everything it depends on.\n");
+    yaml.push_str(&match entrypoints.as_slice() {
+        [entrypoint] => format!("entrypoint: {entrypoint}\n"),
+        _ => format!("entrypoints: [{}]\n", entrypoints.join(", ")),
+    });
+    Ok(yaml)
+}
+
 pub fn run_init(output: &Path, force: bool, out: &dyn UserOutput) -> anyhow::Result<()> {
     // Check if file exists and force flag not set
     if output.exists() && !force {
         out.error(&format!("Error: {} already exists", output.display()));
         out.error("Use --force to overwrite");
         return Err(anyhow::anyhow!("File already exists"));
+    }
+
+    if let Some(compose_file) = fed::compose_import::file_in_dir(match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }) {
+        std::fs::write(output, from_compose(&compose_file)?)?;
+        out.success(&format!("Created {}", output.display()));
+        out.status("\nNext steps:");
+        out.status("  1. Run: fed start");
+        out.status(&format!(
+            "  2. Add the programs you run outside Docker to {}",
+            output.display()
+        ));
+        return Ok(());
     }
 
     std::fs::write(output, TEMPLATE)?;

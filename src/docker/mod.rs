@@ -9,7 +9,7 @@ pub mod registry_auth;
 pub mod runtime;
 pub mod stderr;
 
-pub use client::DockerClient;
+pub use client::{DockerClient, FED_MANAGED_LABEL};
 pub use error::DockerError;
 pub use runtime::binary as runtime_binary;
 pub use stderr::{

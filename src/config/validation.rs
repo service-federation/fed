@@ -2,6 +2,17 @@ use super::{Config, HealthCheck, RestartPolicy, ServiceType, parse_duration_stri
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
+/// Whether `entrypoint` has not been warned about yet. One command can load and
+/// validate the config several times, and the warning is only useful once.
+fn first_time_warned(entrypoint: &str) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    WARNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(entrypoint.to_string())
+}
+
 impl Config {
     /// Validate a service that declares `variants:`.
     ///
@@ -160,6 +171,8 @@ impl Config {
         for ep_name in &entrypoint_names {
             if let Some(service) = self.services.get(*ep_name)
                 && service.startup_message.is_none()
+                && !service.compose_imported
+                && first_time_warned(ep_name)
             {
                 eprintln!(
                     "Warning: Entrypoint service '{}' has no startup_message.\n\
@@ -626,27 +639,36 @@ impl Config {
     /// healthcheck/circuit-breaker supervision still applies as configured
     /// either way; this is only flagging that the *native* Docker-level
     /// safety net a user may be expecting isn't there unless they set
-    /// `restart:` inside the compose file itself.
+    /// `restart:` inside the compose file itself. A config is validated
+    /// several times per command, so the warning is printed once.
     fn warn_on_compose_restart(&self) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
         let findings = self.compose_restart_findings();
         if !findings.is_empty() {
-            eprintln!(
-                "Warning: `restart:` on docker-compose-backed service {} has no effect on \
+            WARNED.call_once(|| {
+                eprintln!(
+                    "Warning: `restart:` on docker-compose-backed service {} has no effect on \
                  Docker's own native restart policy — fed does not rewrite `docker-compose.yml`. \
                  Set `restart:` directly in the compose file for Docker-native restart behavior. \
                  fed's own healthcheck-driven restart/circuit-breaker supervision still applies \
                  as configured.",
-                findings.join(", service ")
-            );
+                    findings.join(", service ")
+                );
+            });
         }
     }
 
     /// Names of docker-compose-backed services that also set `restart:`.
+    /// Services from a `compose:` import are left out: there, a `restart:` in
+    /// fed.yaml is a deliberate choice of fed's supervision over the one in
+    /// the Compose file.
     fn compose_restart_findings(&self) -> Vec<String> {
         self.services
             .iter()
             .filter(|(_, service)| {
-                service.service_type() == ServiceType::DockerCompose && service.restart.is_some()
+                service.service_type() == ServiceType::DockerCompose
+                    && service.restart.is_some()
+                    && !service.compose_imported
             })
             .map(|(name, _)| format!("'{}'", name))
             .collect()

@@ -163,7 +163,9 @@ impl Config {
             .services
             .iter()
             .filter(|(_, service)| {
-                service.compose_file.is_some() && service.compose_service.is_some()
+                service.compose_file.is_some()
+                    && service.compose_service.is_some()
+                    && !service.compose_imported
             })
             .map(|(name, _)| name.clone())
             .collect();

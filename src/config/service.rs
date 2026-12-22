@@ -129,6 +129,11 @@ pub struct Service {
     #[serde(skip)]
     pub compose_imported: bool,
 
+    /// Set internally with `compose_imported`: how to run the service from the
+    /// user's Compose file.
+    #[serde(skip)]
+    pub compose_plan: Option<std::sync::Arc<crate::compose_import::ComposePlan>>,
+
     // Common fields
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub environment: HashMap<String, String>,
@@ -899,6 +904,7 @@ mod merge_completeness {
             compose_service: Some("catalog".to_string()),
             compose_profiles: vec!["dev".to_string()],
             compose_imported: true,
+            compose_plan: Some(Default::default()),
             environment: [("LOG_LEVEL".to_string(), "debug".to_string())].into(),
             healthcheck: Some(HealthCheck::Command("true".to_string())),
             depends_on: vec![DependsOn::Simple("postgres".to_string())],
@@ -965,6 +971,7 @@ mod merge_completeness {
             compose_service,
             compose_profiles,
             compose_imported,
+            compose_plan,
             environment,
             healthcheck,
             depends_on,
@@ -1019,6 +1026,7 @@ mod merge_completeness {
         assert_eq!(compose_service.as_deref(), Some("catalog"));
         assert_eq!(compose_profiles, vec!["dev".to_string()]);
         assert!(compose_imported, "compose_imported must be copied");
+        assert!(compose_plan.is_some(), "compose_plan must be copied");
         assert_eq!(
             environment.get("LOG_LEVEL").map(String::as_str),
             Some("debug")
