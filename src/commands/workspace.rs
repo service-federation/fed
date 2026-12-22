@@ -38,6 +38,7 @@ pub async fn run_workspace(cmd: &WorkspaceCommands, out: &dyn UserOutput) -> any
 struct WorktreeInfo {
     path: PathBuf,
     branch: Option<String>,
+    locked: bool,
 }
 
 async fn list_worktrees_parsed() -> anyhow::Result<Vec<WorktreeInfo>> {
@@ -57,6 +58,7 @@ async fn list_worktrees_parsed() -> anyhow::Result<Vec<WorktreeInfo>> {
     let mut worktrees = Vec::new();
     let mut current_path: Option<PathBuf> = None;
     let mut current_branch: Option<String> = None;
+    let mut current_locked = false;
 
     for line in stdout.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
@@ -65,6 +67,7 @@ async fn list_worktrees_parsed() -> anyhow::Result<Vec<WorktreeInfo>> {
                 worktrees.push(WorktreeInfo {
                     path: p,
                     branch: current_branch.take(),
+                    locked: std::mem::take(&mut current_locked),
                 });
             }
             current_path = Some(PathBuf::from(path));
@@ -77,6 +80,8 @@ async fn list_worktrees_parsed() -> anyhow::Result<Vec<WorktreeInfo>> {
                     .unwrap_or(branch_ref)
                     .to_string(),
             );
+        } else if line == "locked" || line.starts_with("locked ") {
+            current_locked = true;
         }
         // "HEAD <sha>", "bare", "detached", blank lines — ignored
     }
@@ -86,6 +91,7 @@ async fn list_worktrees_parsed() -> anyhow::Result<Vec<WorktreeInfo>> {
         worktrees.push(WorktreeInfo {
             path: p,
             branch: current_branch.take(),
+            locked: current_locked,
         });
     }
 
@@ -303,6 +309,18 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
         bail!("Cannot remove the main worktree");
     }
 
+    // Removing means stopping services and deleting `.fed/`, with its
+    // isolation id and generated secrets. So find out first whether git would
+    // refuse.
+    if wt.locked {
+        bail!(
+            "Worktree '{}' is locked. Run `git worktree unlock {}` first.",
+            name,
+            wt.path.display()
+        );
+    }
+    let mut needs_force = !force && check_clean(&wt.path, name).await?;
+
     // Stop running services if any
     if let Some(count) = count_running_services(&wt.path).await
         && count > 0
@@ -312,17 +330,20 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
             count, name
         ));
         if let Err(e) = super::run_stop_from_state(&wt.path, vec![], out).await {
+            if !force {
+                bail!(
+                    "Worktree '{}' was not removed, because its services could not be stopped: \
+                     {}\nRun `fed ws rm {}` again once they can be, or use `--force` to remove it \
+                     and leave them running.",
+                    name,
+                    e,
+                    name
+                );
+            }
             tracing::warn!("Failed to stop services in worktree: {}", e);
         }
-    }
-
-    // Clean up .fed state
-    let fed_dir = wt.path.join(".fed");
-    if fed_dir.exists() {
-        out.status("  Cleaning up state...");
-        if let Err(e) = std::fs::remove_dir_all(&fed_dir) {
-            tracing::warn!("Failed to remove .fed directory: {}", e);
-        }
+        // A service may have written files while it shut down.
+        needs_force = !force && check_clean(&wt.path, name).await?;
     }
 
     // Remove the worktree
@@ -331,7 +352,7 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
         .to_str()
         .context("Worktree path contains non-UTF-8 characters")?;
     let mut args = vec!["worktree", "remove"];
-    if force {
+    if force || needs_force {
         args.push("--force");
     }
     args.push(wt_path_str);
@@ -347,16 +368,73 @@ async fn ws_rm(name: &str, force: bool, out: &dyn UserOutput) -> anyhow::Result<
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         if msg.contains("contains modified or untracked files") {
-            bail!(
-                "Worktree '{}' has uncommitted changes. Use `--force` to remove anyway.",
-                name
-            );
+            return Err(uncommitted_changes(name));
         }
         bail!("git worktree remove failed: {}", msg);
     }
 
     out.success(&format!("  Removed worktree '{}'", name));
     Ok(())
+}
+
+fn uncommitted_changes(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Worktree '{}' has uncommitted changes. Use `--force` to remove anyway.",
+        name
+    )
+}
+
+/// Fail where `git worktree remove` would refuse the files in a worktree.
+///
+/// fed's own untracked files in `.fed/` do not count. A repository that does
+/// not ignore them needs `--force` for the removal, which `true` asks for.
+async fn check_clean(worktree: &Path, name: &str) -> anyhow::Result<bool> {
+    // Git removes the record of a directory that is already gone.
+    if !worktree.exists() {
+        return Ok(false);
+    }
+
+    let status = git_output(
+        worktree,
+        &["status", "--porcelain", "-z", "--ignore-submodules=none"],
+    )
+    .await?;
+    let mut only_fed_files = false;
+    for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
+        if !entry.starts_with("?? .fed/") {
+            return Err(uncommitted_changes(name));
+        }
+        only_fed_files = true;
+    }
+
+    let index = git_output(worktree, &["ls-files", "--stage", "-z"]).await?;
+    let has_submodule = index
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        .any(|(_, path)| worktree.join(path).join(".git").exists());
+    if has_submodule {
+        bail!(
+            "Worktree '{}' contains a submodule. Use `--force` to remove anyway.",
+            name
+        );
+    }
+
+    Ok(only_fed_files)
+}
+
+async fn git_output(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir);
+    let output = output_with_timeout(command, GIT_TIMEOUT)
+        .await
+        .with_context(|| format!("git {} timed out", args[0]))?
+        .with_context(|| format!("Failed to run git {}", args[0]))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args[0], stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 async fn ws_prune(out: &dyn UserOutput) -> anyhow::Result<()> {
