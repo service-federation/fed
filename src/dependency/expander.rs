@@ -370,6 +370,8 @@ impl<'a> ExternalServiceExpander<'a> {
         };
 
         // Resolve templates in various fields
+        Resolver::substitute_plain_fields(&mut adjusted, parameter_mapping);
+
         if let Some(ref process) = adjusted.process {
             adjusted.process = Some(self.resolver.resolve_template(process, parameter_mapping)?);
         }
@@ -690,6 +692,7 @@ services:
   collector:
     expose: true
     process: echo {{LEVEL}}
+    clean: rm {{LEVEL}}.log
     depends_on: [store]
 "#,
         );
@@ -710,6 +713,7 @@ services:
 
         let log = &expanded.services["imported:log"];
         assert_eq!(log.process.as_deref(), Some("echo debug"));
+        assert_eq!(log.clean.as_deref(), Some("rm debug.log"));
         assert_eq!(log.depends_on[0].service_name(), "imported:log:store");
         assert!(expanded.services.contains_key("imported:log:store"));
     }
