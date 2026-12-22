@@ -66,13 +66,16 @@ impl Resolver {
                 if param.value.is_none() {
                     param.value = Some(value);
                 }
-            } else {
+            } else if env_file_path != crate::fed_dir::GENERATED_SECRETS_REL {
                 // Variable is not declared as a parameter - this is an error
                 return Err(Error::UndeclaredEnvVariable {
                     name: key,
                     env_file: env_file_path,
                 });
             }
+            // fed's own generated secrets file may hold names that fed.yaml no
+            // longer declares, after a secret was removed or on another
+            // branch. They are ignored, and kept for when the name returns.
         }
 
         Ok(())
