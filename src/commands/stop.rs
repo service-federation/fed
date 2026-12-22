@@ -46,13 +46,21 @@ pub async fn run_stop(
             .set_all_desired_state(DesiredState::Stopped)
             .await;
 
-        orchestrator.stop_all().await?;
-        super::forget_session_variants(orchestrator.work_dir());
+        // A service that cannot be stopped, say a container while Docker is
+        // unreachable, must not keep the others running. It stays in state.
+        let stopped = orchestrator.stop_all().await;
+        if stopped.is_ok() {
+            super::forget_session_variants(orchestrator.work_dir());
+        }
 
         // If the config changed since services were started, some running services may
         // still exist in state but not in the current config (so stop_all won't see them).
         // Best-effort stop those remaining state-tracked services.
-        let extra_stopped = stop_remaining_state_services(orchestrator, out).await;
+        // After a failure, what the config names has had its turn above.
+        let extra_stopped = stop_remaining_state_services(orchestrator, out, |name| {
+            stopped.is_err() && config.services.contains_key(name)
+        })
+        .await;
         if extra_stopped > 0 {
             out.status(&format!(
                 "Stopped {} additional service(s) from state",
@@ -82,6 +90,16 @@ pub async fn run_stop(
 
         #[cfg(unix)]
         fed::service::hosted::sweep_dead_sockets(orchestrator.work_dir());
+        if let Err(error) = stopped {
+            let tracked = orchestrator.state_tracker.read().await.get_services().await;
+            let mut names: Vec<_> = tracked.into_keys().collect();
+            names.sort();
+            anyhow::bail!(
+                "{}\nStill tracked: {}. Run `fed stop` again once they can be stopped.",
+                error,
+                names.join(", ")
+            );
+        }
         orchestrator.cleanup().await;
     } else {
         // Expand tag references (e.g., @backend) into service names
@@ -175,7 +193,11 @@ pub(crate) fn state_status_is_active(status: Status) -> bool {
 ///
 /// This catches cases where services are running but no longer appear in the
 /// current config (e.g., services renamed/removed).
-async fn stop_remaining_state_services(orchestrator: &Orchestrator, out: &dyn UserOutput) -> usize {
+async fn stop_remaining_state_services(
+    orchestrator: &Orchestrator,
+    out: &dyn UserOutput,
+    skip: impl Fn(&str) -> bool,
+) -> usize {
     use fed::state::SqliteStateTracker;
 
     // Avoid holding the outer RwLock across await by cloning the DB connection.
@@ -203,7 +225,7 @@ async fn stop_remaining_state_services(orchestrator: &Orchestrator, out: &dyn Us
     let mut stopped_names: Vec<String> = Vec::new();
 
     for (name, state) in services {
-        if !state_status_is_active(state.status) && state.host_pid.is_none() {
+        if skip(&name) || (!state_status_is_active(state.status) && state.host_pid.is_none()) {
             continue;
         }
 
