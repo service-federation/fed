@@ -391,3 +391,67 @@ fn test_restart_after_stop_resets_desired_state_to_running() {
     let _ = run_fed(&config_path, workdir, &["stop"]);
     wait_for_pid_exit(pid, Duration::from_secs(8));
 }
+
+/// `fed stop` while another terminal's `fed start` is still in `install:`
+/// keeps the service from starting, and the start says why it gave up.
+#[test]
+fn stop_during_install_is_honored_and_explained() {
+    for stop in [&["stop"][..], &["stop", "web"]] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let config = temp.path().join("fed.yaml");
+        std::fs::write(
+            &config,
+            r#"
+services:
+  web:
+    install: touch installing; sleep 5
+    process: touch started; sleep 353
+"#,
+        )
+        .unwrap();
+        let fed = || {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fed"));
+            command
+                .arg("-c")
+                .arg(&config)
+                .arg("-w")
+                .arg(temp.path())
+                .env("HOME", home.path())
+                .env("FED_STACK_REGISTRY_DIR", home.path().join("stacks"))
+                .env("FED_NON_INTERACTIVE", "1");
+            command
+        };
+
+        let start = fed()
+            .args(["start", "web"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if temp.path().join("installing").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let stopped = fed().args(stop).output().unwrap();
+        let start = start.wait_with_output().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let started = temp.path().join("started").exists();
+        let _ = fed().arg("stop").output();
+
+        assert!(stopped.status.success(), "{stop:?}");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&start.stdout),
+            String::from_utf8_lossy(&start.stderr)
+        );
+        assert!(!started, "{stop:?}: the service started anyway\n{said}");
+        assert!(!start.status.success(), "{stop:?}\n{said}");
+        assert!(
+            said.contains("was stopped while it was starting"),
+            "{stop:?}\n{said}"
+        );
+    }
+}

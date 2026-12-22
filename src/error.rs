@@ -145,6 +145,9 @@ pub enum Error {
     #[error("Operation cancelled for service '{0}'")]
     Cancelled(String),
 
+    #[error("'{0}' was stopped while it was starting. Run `fed start {0}` to start it.")]
+    StoppedWhileStarting(String),
+
     #[error("Multiple errors occurred:\n{}", .0.iter().map(|e| format!("  - {}", e)).collect::<Vec<_>>().join("\n"))]
     Multiple(Vec<Error>),
 

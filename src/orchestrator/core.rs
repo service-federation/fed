@@ -1661,6 +1661,18 @@ impl Orchestrator {
                 .instrument(tracing::info_span!("preflight_foreign_listener"))
                 .await?;
 
+            // A `fed stop` in another terminal during the hooks above removes or
+            // updates the row. Honor it rather than start the service anyway.
+            if !self
+                .state_tracker
+                .read()
+                .await
+                .is_desired_running(name)
+                .await
+            {
+                return Err(Error::StoppedWhileStarting(name.to_string()));
+            }
+
             // Start the service — hold manager lock for cancellation check + start
             async {
                 let mut manager = manager_arc.lock().await;
