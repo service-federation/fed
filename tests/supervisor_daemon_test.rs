@@ -194,10 +194,16 @@ services:
 /// stay alive throughout (a single-service project would have the
 /// supervisor correctly self-exit once its only service is stopped, which
 /// would defeat the point of that test).
+/// Makes a fixture's `sleep N.MARKER` this run's own, so that a pgrep for it
+/// cannot match another test, or a process an interrupted run left behind.
+fn with_own_marker(text: &str) -> String {
+    text.replace("MARKER", &std::process::id().to_string())
+}
+
 const TWO_STEADY_ALWAYS_CONFIG: &str = r#"
 services:
   steady:
-    process: sleep 371
+    process: sleep 371.MARKER
     restart: always
   keepalive:
     process: sleep 302
@@ -320,7 +326,7 @@ fn test_supervisor_never_resurrects_desired_state_stopped_service() {
     // would have it correctly self-exit once its only service is stopped
     // (see Design's per-tick self-exit check), which isn't what this test
     // is checking.
-    let config_path = create_test_config(&temp_dir, TWO_STEADY_ALWAYS_CONFIG);
+    let config_path = create_test_config(&temp_dir, &with_own_marker(TWO_STEADY_ALWAYS_CONFIG));
 
     let start = run_fed(&config_path, workdir, &["start", "steady", "keepalive"]);
     assert!(start.status.success(), "start failed: {}", combined(&start));
@@ -355,7 +361,7 @@ fn test_supervisor_never_resurrects_desired_state_stopped_service() {
     // `sleep 302`) so this check can't accidentally pass because the
     // *other*, still-running service happens to match the same pattern.
     let no_stray_process = Command::new("pgrep")
-        .args(["-f", "sleep 371"])
+        .args(["-f", &with_own_marker("sleep 371.MARKER")])
         .output()
         .map(|o| !o.status.success()) // pgrep exits 1 when nothing matches
         .unwrap_or(true);
@@ -648,13 +654,12 @@ fn test_live_supervisor_never_triggers_lock_contention_warning() {
 /// self-exit check (`Orchestrator::any_supervised_service_desired_running`)
 /// combined with `stop.rs`'s `signal_stop_and_wait` teardown call should
 /// bring the whole daemon down, with no resurrection afterward.
-/// Soak-private fixture: `sleep 307` is used by no other test in the
-/// workspace, so the trailing pgrep can't see a parallel sibling's
-/// process (the earlier `sleep 300`/`sleep 371` collision taught this).
+/// Use through `with_own_marker`, because the test looks for the process with
+/// pgrep, which sees the whole machine.
 const SOAK_CONFIG: &str = r#"
 services:
   steady:
-    process: sleep 307
+    process: sleep 307.MARKER
     restart: always
 "#;
 
@@ -662,7 +667,7 @@ services:
 fn test_full_cycle_soak_start_crash_loop_stop_daemon_exits_no_resurrection() {
     let temp_dir = tempfile::tempdir().unwrap();
     let workdir = temp_dir.path();
-    let config_path = create_test_config(&temp_dir, SOAK_CONFIG);
+    let config_path = create_test_config(&temp_dir, &with_own_marker(SOAK_CONFIG));
 
     let start = run_fed(&config_path, workdir, &["start", "steady"]);
     assert!(start.status.success(), "start failed: {}", combined(&start));
@@ -730,7 +735,7 @@ fn test_full_cycle_soak_start_crash_loop_stop_daemon_exits_no_resurrection() {
         "'steady' must remain stopped and unregistered after the full cycle"
     );
     let no_stray_process = Command::new("pgrep")
-        .args(["-f", "sleep 307"])
+        .args(["-f", &with_own_marker("sleep 307.MARKER")])
         .output()
         .map(|o| !o.status.success()) // pgrep exits 1 when nothing matches
         .unwrap_or(true);
