@@ -199,3 +199,31 @@ services:
     assert!(valid, "{stderr}");
     assert!(!temp_dir.path().join(".fed").exists());
 }
+
+#[test]
+fn validate_warns_about_an_unknown_parameter_type() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "parameters:\n  PORT: { type: prot, default: 8080 }\n  NAME: { type: string, default: web }\nservices:\n  web: { process: sleep 1 }\n",
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fed"))
+        .arg("validate")
+        .current_dir(temp_dir.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("parameter 'PORT': unknown type 'prot'"),
+        "{text}"
+    );
+    assert!(!text.contains("'NAME'"), "{text}");
+}
