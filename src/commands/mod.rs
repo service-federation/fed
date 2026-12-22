@@ -41,7 +41,7 @@ pub(crate) mod suggest;
 
 pub use auth::{run_login, run_logout, run_whoami};
 pub use build::run_build;
-pub use clean::run_clean;
+pub use clean::{run_clean, run_clean_unresolved};
 pub use debug::{DebugCommand, run_debug};
 pub use docker::{run_docker_build, run_docker_push};
 pub use doctor::run_doctor;
