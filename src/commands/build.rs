@@ -13,6 +13,10 @@ pub async fn run_build(
     json: bool,
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
+    if json {
+        fed::progress::keep_stdout_for_data();
+    }
+
     let services_to_build = if services.is_empty() {
         config
             .services
@@ -27,6 +31,9 @@ pub async fn run_build(
 
     if services_to_build.is_empty() {
         out.status("No services with build field found");
+        if json {
+            fed::progress::print_data("[]");
+        }
         return Ok(());
     }
 
@@ -75,8 +82,8 @@ pub async fn run_build(
 
     out.success("\nAll builds completed successfully.");
 
-    if json && !results.is_empty() {
-        out.status(&serde_json::to_string_pretty(&results)?);
+    if json {
+        fed::progress::print_data(&serde_json::to_string_pretty(&results)?);
     }
 
     Ok(())

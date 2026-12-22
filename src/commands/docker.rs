@@ -83,6 +83,9 @@ pub async fn run_docker_build(
     json: bool,
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
+    if json {
+        fed::progress::keep_stdout_for_data();
+    }
     let services_to_build = docker_build_services(config, &services);
 
     if services_to_build.is_empty() {
@@ -93,6 +96,9 @@ pub async fn run_docker_build(
                 "None of the specified services have Docker build configuration: {}",
                 services.join(", ")
             ));
+        }
+        if json {
+            fed::progress::print_data("[]");
         }
         return Ok(());
     }
@@ -144,7 +150,7 @@ pub async fn run_docker_build(
     }
 
     if json {
-        out.status(&serde_json::to_string_pretty(&results)?);
+        fed::progress::print_data(&serde_json::to_string_pretty(&results)?);
     } else {
         out.success("\nAll Docker image builds completed successfully.");
     }
