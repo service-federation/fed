@@ -91,7 +91,11 @@ pub struct ComposePlan {
     pub one_shot: bool,
     /// Compose builds the image, so the code is likely in this repo.
     pub builds: bool,
-    has_container_name: bool,
+    /// The file's `container_name`, which other containers may use as a host
+    /// name.
+    container_name: Option<String>,
+    /// Keys of the networks the service joins that are not external.
+    own_networks: Vec<String>,
     /// Compose refuses a container name on a service with several containers.
     replicated: bool,
     /// The fed service name, as part of a container name.
@@ -146,10 +150,23 @@ impl ComposePlan {
                 lines.push(format!("    container_name: {name}"));
             }
             ComposeScope::Checkout => {}
-            _ if self.has_container_name => {
+            _ if self.container_name.is_some() => {
                 lines.push("    container_name: !reset null".to_string());
             }
             _ => {}
+        }
+        // Keep the file's name resolvable for the containers in this stack. Not
+        // on an external network, where the checkout's own stack answers to it.
+        if let Some(name) = &self.container_name
+            && scope_id.is_some()
+            && !self.own_networks.is_empty()
+        {
+            let networks: BTreeMap<&String, Value> = self
+                .own_networks
+                .iter()
+                .map(|key| (key, json!({ "aliases": [name] })))
+                .collect();
+            lines.push(format!("    networks: {}", json!(networks)));
         }
         if scope_id.is_some() {
             lines.push(format!("    labels: [{}]", json!(FED_MANAGED_LABEL)));
@@ -516,7 +533,19 @@ fn add_services(
                 .flatten()
                 .any(|count| count.as_u64().is_some_and(|count| count != 1)),
             container: crate::service::sanitize_container_name_component(&fed_name),
-            has_container_name: value.get("container_name").is_some_and(|n| !n.is_null()),
+            container_name: value
+                .get("container_name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            // Absent with `network_mode`, which allows no networks.
+            own_networks: value
+                .get("networks")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(key, _)| key.clone())
+                .filter(|key| own_resources(model, "networks").any(|(own, _)| own == key))
+                .collect(),
             has_private_image_tag: image.is_some() && builds(value) && !image_pulled_elsewhere,
             volumes: volumes.clone(),
             named_networks: named_networks.clone(),
@@ -1031,6 +1060,34 @@ mod tests {
             Value::Null,
             "a throwaway stack has a project of its own, which names its containers"
         );
+    }
+
+    #[test]
+    fn a_container_name_stays_resolvable_in_isolation() {
+        let mut model = model();
+        model["services"]["db"]["networks"] = json!({ "default": null, "shared": null });
+        model["networks"]["shared"] = json!({ "name": "shared", "external": true });
+        model["services"]["mail"]["network_mode"] = json!("host");
+        model["services"]["mail"]["container_name"] = json!("shop-mail");
+        let mut config = Config::default();
+        import(&mut config, options(), &model);
+
+        for scope in [
+            ComposeScope::Isolated("iso-1".into()),
+            ComposeScope::Throwaway("iso-2".into()),
+        ] {
+            let db = override_for(&config, "db", &[], scope.clone());
+            assert_eq!(
+                db["services"]["db"]["networks"],
+                json!({ "default": { "aliases": ["shop-db"] } })
+            );
+            // `network_mode` and `networks` exclude each other.
+            let mail = override_for(&config, "mail", &[], scope);
+            assert_eq!(mail["services"]["mail"].get("networks"), None);
+        }
+        let declared = ["127.0.0.1:5432:5432/tcp"];
+        let own = override_for(&config, "db", &declared, ComposeScope::Checkout);
+        assert_eq!(own, Value::Null);
     }
 
     #[test]
