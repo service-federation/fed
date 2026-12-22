@@ -350,8 +350,6 @@ impl Resolver {
         let generated_env_key = crate::fed_dir::GENERATED_SECRETS_REL.to_string();
         let cache_path = crate::fed_dir::secrets_cache_path(&work_dir);
         let cache_source = crate::cloud::vault_source(&work_dir);
-        // A link that cannot be read does not say whether the cache is wanted,
-        // so the cache is left in place until it can.
         let link_error = crate::cloud::load_link(&work_dir).err();
         let memory_only = self.secret_cache == crate::orchestrator::SecretCacheMode::Memory;
 
@@ -366,7 +364,7 @@ impl Resolver {
             // file-backed cache before resolving anything. Failing to remove it
             // must be loud; silently leaving plaintext behind would violate the
             // mode's central promise.
-            if cache_path.exists() && link_error.is_none() {
+            if cache_path.exists() {
                 std::fs::remove_file(&cache_path).map_err(|e| {
                     Error::Filesystem(format!(
                         "Cannot remove plaintext vault secrets cache '{}' for memory mode: {}",
@@ -737,10 +735,10 @@ impl Resolver {
             .filter(|(_, p)| p.is_manual_secret())
             .map(|(name, _)| name.clone())
             .collect();
+        // A stored or env_file value does not take a parameter off this list: its
+        // generator can still run and pass the vault value on to another one.
         add_dependents(&effective_params, &mut from_manual, |name, param| {
-            param.value.is_none()
-                && !analysis.existing_values.contains_key(name)
-                && !random.contains_key(name)
+            param.value.is_none() && !random.contains_key(name)
         });
 
         let known = known_values(&effective_params, &analysis.existing_values, &random);
@@ -1199,6 +1197,43 @@ mod tests {
         assert!(!marker.exists(), "part of the value was run");
     }
 
+    /// A generator that is not a secret always runs, also when an env_file sets
+    /// the parameter, so what it passes on is still the vault's value.
+    #[test]
+    fn a_vault_value_passed_on_by_a_plain_generator_is_not_written() {
+        use crate::config::{Config, Parameter};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::write(temp_dir.path().join(".env"), "MID=unused\n").unwrap();
+        let mut config = Config::default();
+        config.env_file = vec![".env".to_string()];
+        let mut seed = secret(None);
+        seed.source = Some("manual".to_string());
+        config.parameters.insert("SEED".to_string(), seed);
+        config.parameters.insert(
+            "MID".to_string(),
+            Parameter {
+                generate: Some("printf %s {{SEED}}".to_string()),
+                ..Default::default()
+            },
+        );
+        config
+            .parameters
+            .insert("RESULT".to_string(), secret(Some("printf %s {{MID}}")));
+        let mut resolver = Resolver::new();
+        resolver.set_work_dir(temp_dir.path());
+        resolver.set_test_vault_values(HashMap::from([(
+            "SEED".to_string(),
+            "from-the-vault".to_string(),
+        )]));
+
+        resolver.resolve_parameters(&mut config).unwrap();
+
+        let generated = temp_dir.path().join(crate::fed_dir::GENERATED_SECRETS_REL);
+        assert!(!generated.exists());
+    }
+
     #[test]
     fn a_secret_built_from_a_vault_value_follows_it_and_is_not_written() {
         use crate::config::Config;
@@ -1500,8 +1535,6 @@ mod tests {
             "org: acme\nproject: web\nsecret_cache: File\n",
         )
         .unwrap();
-        let cache = temp_dir.path().join(".fed/secrets.cache.env");
-        std::fs::write(&cache, "API_KEY=cached\n").unwrap();
 
         let mut config = Config::default();
         config.parameters.insert(
@@ -1519,7 +1552,6 @@ mod tests {
         let err = resolver.resolve_parameters(&mut config).unwrap_err();
 
         assert!(err.to_string().contains("cloud.yaml"), "got: {err}");
-        assert!(cache.exists(), "the cache may well be wanted");
     }
 
     #[test]

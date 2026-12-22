@@ -35,12 +35,13 @@ pub async fn run_link(
         project,
         secret_cache,
     };
-    // Cached values belong to the project they were fetched from.
+    let path = cloud::save_link(&work_dir, &link)?;
+    // Cached values belong to the project they were fetched from. Deleted only
+    // now, so that a link that cannot be saved leaves the checkout as it was.
     let cache = fed::fed_dir::secrets_cache_path(&work_dir);
     if !same_project && cache.exists() {
         std::fs::remove_file(&cache).with_context(|| format!("removing {}", cache.display()))?;
     }
-    let path = cloud::save_link(&work_dir, &link)?;
     out.success(&format!(
         "Linked to {}/{} ({})",
         link.org,
