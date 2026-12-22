@@ -527,3 +527,31 @@ services:
         "catalog was killed before it finished shutting down"
     );
 }
+
+/// A start that times out must not leave the `install:` hook running, or a
+/// retry would run a second install beside it.
+#[cfg(unix)]
+#[test]
+fn a_start_timeout_kills_the_install_hook_and_its_children() {
+    let (temp_dir, config_path) = create_test_config(
+        r#"
+services:
+  web:
+    install: sh -c 'sleep 351; true' && echo finished
+    process: sleep 352
+    startup_timeout: 2s
+"#,
+    );
+    let workdir = temp_dir.path().to_str().unwrap();
+
+    let output = fed_start(&config_path, workdir, "web");
+    std::thread::sleep(Duration::from_millis(500));
+    let left = find_processes_by_marker("sleep 351");
+    for (pid, _) in &left {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+    fed_stop(&config_path, workdir);
+
+    assert!(!output.status.success(), "the start should time out");
+    assert!(left.is_empty(), "the hook kept running: {left:?}");
+}
