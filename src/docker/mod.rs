@@ -16,6 +16,25 @@ pub use stderr::{
     stderr_indicates_missing_container, stderr_indicates_not_running, stderr_indicates_pull_noop,
 };
 
+/// The first Compose that understands `!override` and `!reset`, which fed uses
+/// to change what an imported Compose file says.
+pub const MIN_COMPOSE_VERSION: &str = "2.24.4";
+
+/// Whether the output of `docker compose version` names a version older than
+/// [`MIN_COMPOSE_VERSION`]. Unknown output counts as new enough.
+pub fn compose_is_too_old(version_output: &str) -> bool {
+    let numbers = |text: &str| -> Option<Vec<u32>> {
+        let numbers: Vec<u32> = text
+            .trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .map_while(|part| part.parse().ok())
+            .collect();
+        (numbers.len() >= 3).then(|| numbers[..3].to_vec())
+    };
+    let found = version_output.split_whitespace().find_map(numbers);
+    found.is_some_and(|found| Some(found) < numbers(MIN_COMPOSE_VERSION))
+}
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -276,5 +295,24 @@ mod tests {
             "Retry should respect timeout, but took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn versions_before_the_override_tags_are_too_old() {
+        for old in [
+            "Docker Compose version v2.24.3",
+            "Docker Compose version 2.9.0-desktop.1",
+            "docker-compose version 1.29.2, build 5becea4c",
+        ] {
+            assert!(compose_is_too_old(old), "{old}");
+        }
+        for new in [
+            "Docker Compose version v2.24.4",
+            "Docker Compose version 5.6.1",
+            "Docker Compose version v2.31.0-desktop.2",
+            "something else",
+        ] {
+            assert!(!compose_is_too_old(new), "{new}");
+        }
     }
 }

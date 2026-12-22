@@ -455,6 +455,26 @@ impl DockerComposeService {
         Ok(stdout.contains("running") || stdout.contains("Up"))
     }
 
+    /// An older Compose ignores or rejects the tags in fed's override, and its
+    /// message does not say what to do about it.
+    async fn mention_old_compose(&self, error: String) -> String {
+        if !self.compose_imported {
+            return error;
+        }
+        let Ok(output) = crate::docker::DockerClient::new().compose_version().await else {
+            return error;
+        };
+        let version = String::from_utf8_lossy(&output.stdout);
+        if !crate::docker::compose_is_too_old(&version) {
+            return error;
+        }
+        format!(
+            "fed needs Docker Compose {} or newer to import a Compose file, and this is '{}'. {error}",
+            crate::docker::MIN_COMPOSE_VERSION,
+            version.trim()
+        )
+    }
+
     /// Exit code of the service's container, or `None` when it has not run or has
     /// not finished.
     async fn exit_code(&self) -> Result<Option<i64>> {
@@ -647,6 +667,8 @@ impl ServiceManager for DockerComposeService {
                 }
                 // Lock is dropped here before await
             };
+
+            let error_msg = self.mention_old_compose(error_msg).await;
 
             // Clean up only this service. Project-wide `down` would destroy
             // healthy sibling services backed by the same Compose file.

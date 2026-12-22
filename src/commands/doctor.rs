@@ -34,11 +34,17 @@ pub async fn run_doctor(out: &dyn UserOutput) -> anyhow::Result<()> {
     }
 
     // Check docker-compose
-    out.progress("docker-compose: ");
+    out.progress("Compose: ");
     match docker.compose_version().await {
         Ok(output) if output.status.success() => {
             let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            out.finish_progress(&version);
+            match fed::docker::compose_is_too_old(&version) {
+                true => out.finish_progress(&format!(
+                    "{version} ({} or newer is needed to import a Compose file)",
+                    fed::docker::MIN_COMPOSE_VERSION
+                )),
+                false => out.finish_progress(&version),
+            }
         }
         _ => {
             out.finish_progress("Not found (optional)");
