@@ -107,7 +107,7 @@ pub fn hash_work_dir(work_dir: &Path) -> String {
 }
 
 /// FNV-1a 32-bit hash — deterministic across Rust versions and platforms.
-pub(crate) fn fnv1a_32(data: &[u8]) -> u32 {
+fn fnv1a_32(data: &[u8]) -> u32 {
     const FNV_OFFSET: u32 = 2_166_136_261;
     const FNV_PRIME: u32 = 16_777_619;
     let mut hash = FNV_OFFSET;

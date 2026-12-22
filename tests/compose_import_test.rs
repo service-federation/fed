@@ -478,3 +478,29 @@ fn data_from_plain_compose_is_pointed_out_once() {
     let second = checkout.fed(&["start"]);
     assert!(!second.contains(&old), "{second}");
 }
+
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker (CI: cargo test --features docker-tests)
+fn isolated_files_still_share_a_network_that_one_of_them_creates() {
+    let network = format!("fed-test-net-{:08x}", rand_suffix());
+    let db = format!(
+        "services:\n  db:\n    image: redis:7-alpine\nnetworks:\n  default:\n    name: {network}\n"
+    );
+    let app = format!(
+        "services:\n  app:\n    image: redis:7-alpine\n    command: sleep 600\n    depends_on:\n      ping: {{ condition: service_completed_successfully }}\n  ping:\n    image: redis:7-alpine\n    command: redis-cli -e -h db ping\nnetworks:\n  default:\n    name: {network}\n    external: true\n"
+    );
+    let fed_yaml = r#"
+compose: [./app.yaml, ./compose.yaml]
+services:
+  ping:
+    depends_on: [db]
+entrypoint: app
+"#;
+    let checkout = Checkout::new("unused", Some(fed_yaml));
+    fs::write(checkout.0.path().join("compose.yaml"), db).unwrap();
+    fs::write(checkout.0.path().join("app.yaml"), app).unwrap();
+
+    checkout.fed(&["isolate", "enable"]);
+    checkout.fed(&["start"]);
+    checkout.fed(&["stop"]);
+}
