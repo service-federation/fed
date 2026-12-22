@@ -512,3 +512,41 @@ entrypoint: simple-service
         "Should indicate no port conflicts"
     );
 }
+
+#[test]
+fn test_dry_run_runs_no_generator_and_writes_nothing() {
+    let config = r#"
+parameters:
+  SECRET: { type: secret }
+  DERIVED: { type: secret, generate: "touch derived-ran; echo derived" }
+  STAMP: { generate: "touch stamp-ran; echo a", either: [a, b] }
+  LABEL: { default: "v-{{STAMP}}" }
+
+services:
+  web:
+    process: "echo {{SECRET}} {{DERIVED}} {{LABEL}}"
+
+entrypoint: web
+"#;
+    let (temp_dir, config_path) = create_test_config(config);
+    let home = tempfile::tempdir().expect("Failed to create temp dir");
+
+    let output = Command::new(fed_binary())
+        .args(["-c", config_path.to_str().unwrap(), "start", "--dry-run"])
+        .current_dir(temp_dir.path())
+        .env("HOME", home.path())
+        .env("FED_NON_INTERACTIVE", "1")
+        .output()
+        .expect("Failed to run dry-run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let left: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["service-federation.yaml"]);
+}

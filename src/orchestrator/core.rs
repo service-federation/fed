@@ -756,7 +756,7 @@ impl Orchestrator {
             self.isolation_id = Self::load_isolation_id_read_only(&self.work_dir);
         }
         self.collect_managed_ports().await;
-        self.initialize_dry_run().await?;
+        self.resolve_without_registering().await?;
         // Newly-stale services may need to bind these ports during recovery.
         self.release_port_listeners_once();
 
@@ -933,8 +933,14 @@ impl Orchestrator {
     ///
     /// This resolves parameters and builds dependency ordering, but intentionally
     /// avoids mutating persistent state (no service registration, no port
-    /// persistence, no Docker cleanup).
+    /// persistence, no Docker cleanup). It runs no `generate` command and
+    /// writes no secret; values a start would generate are stand-ins.
     pub async fn initialize_dry_run(&mut self) -> Result<()> {
+        self.resolver.set_preview(true);
+        self.resolve_without_registering().await
+    }
+
+    async fn resolve_without_registering(&mut self) -> Result<()> {
         // Work dir is required for resolving global env_file paths.
         self.resolver.set_work_dir(&self.work_dir);
 
