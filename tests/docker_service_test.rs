@@ -474,6 +474,42 @@ async fn test_docker_service_orphan_cleanup() {
     service.stop().await.ok();
 }
 
+/// `sleep` ignores SIGTERM as the first process of a container, so stopping it
+/// takes as long as fed gives it. Docker's own default is ten seconds.
+#[tokio::test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker
+async fn a_container_is_given_its_grace_period() {
+    require_docker!();
+    let _docker_guard = DOCKER_TEST_LOCK.lock().await;
+
+    let config = ServiceConfig {
+        image: Some("alpine:3".to_string()),
+        command: Some(fed::config::DockerCommand::List(vec![
+            "sleep".to_string(),
+            "300".to_string(),
+        ])),
+        grace_period: Some("1s".to_string()),
+        ..Default::default()
+    };
+    let mut service = DockerService::new(
+        "test-grace".to_string(),
+        config,
+        HashMap::new(),
+        "/tmp".to_string(),
+        None,
+    );
+    service.start().await.expect("Start should succeed");
+
+    let begun = std::time::Instant::now();
+    service.stop().await.expect("Stop should succeed");
+
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "took {:?}",
+        begun.elapsed()
+    );
+}
+
 // ============================================================================
 // Container Naming and Labels Tests
 // ============================================================================

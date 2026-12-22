@@ -367,6 +367,21 @@ impl DockerClient {
         Err(DockerError::failed(Self::cmd_str(&["stop"]), &output))
     }
 
+    /// Stop a container, and kill it if it is still running after `grace`
+    /// instead of after the time Docker or the image chose.
+    pub async fn stop_with_grace(
+        &self,
+        container: &str,
+        grace: Duration,
+        timeout: Duration,
+    ) -> Result<(), DockerError> {
+        // Docker takes whole seconds.
+        let seconds = grace.as_millis().div_ceil(1000).to_string();
+        self.run_success(&["stop", "-t", &seconds, container], grace + timeout)
+            .await
+            .map(|_| ())
+    }
+
     /// Stop a container with a specific grace period, then remove it.
     pub async fn stop_and_remove(
         &self,
