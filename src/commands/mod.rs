@@ -62,7 +62,7 @@ pub use script::run_script;
 pub use secrets_cmd::run_secrets;
 pub use start::{StartOptions, resolve_foreground_target, run_start};
 pub use status::run_status;
-pub use stop::{run_stop, run_stop_from_state};
+pub use stop::{reject_unknown_services, run_stop, run_stop_from_state};
 pub use supervise::InheritedFlags;
 pub use supervise::run_supervise;
 pub(crate) use supervise::{any_needs_supervision, spawn_if_needed as spawn_supervisor_if_needed};
@@ -112,4 +112,36 @@ pub fn emit_config_warnings(config: &fed::Config, out: &dyn crate::output::UserO
             legacy_compose.join(", ")
         ));
     }
+}
+
+/// An `@tag` that no service carries is a typo, which must not pass for
+/// success.
+pub fn reject_unknown_tags(
+    config: &fed::config::Config,
+    selection: &[String],
+) -> anyhow::Result<()> {
+    let Some(unknown) = selection
+        .iter()
+        .filter_map(|item| item.strip_prefix('@'))
+        .find(|tag| config.services_with_tag(tag).is_empty())
+    else {
+        return Ok(());
+    };
+    let tags: std::collections::BTreeSet<&str> = config
+        .services
+        .values()
+        .flat_map(|service| service.tags.iter().map(String::as_str))
+        .collect();
+    let mut message = suggest::with_did_you_mean(
+        &format!("No service has the tag '@{unknown}'."),
+        unknown,
+        tags.iter().copied(),
+    );
+    if tags.is_empty() {
+        message.push_str("\n\nNo service in this config has tags.");
+    } else {
+        let tags: Vec<_> = tags.iter().map(|tag| format!("@{tag}")).collect();
+        message.push_str(&format!("\n\nTags in this config: {}", tags.join(", ")));
+    }
+    anyhow::bail!(message)
 }

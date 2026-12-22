@@ -1850,3 +1850,39 @@ fn test_start_isolate_flag_parses() {
     assert!(db_port > 1024, "DB port {} out of valid range", db_port);
     assert_ne!(api_port, db_port, "Ports should differ from each other");
 }
+
+#[test]
+fn misspelt_services_and_tags_do_not_report_success() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "services:\n  api:\n    process: exec sleep 300\n    tags: [backend]\nentrypoint: api\n",
+    )
+    .unwrap();
+    let fed = |args: &[&str]| {
+        Command::new(fed_binary())
+            .args(["-w", temp_dir.path().to_str().unwrap()])
+            .args(args)
+            .env("HOME", temp_dir.path())
+            .env("FED_STACK_REGISTRY_DIR", temp_dir.path().join("stacks"))
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed")
+    };
+
+    for (args, expected) in [
+        (vec!["start", "--dry-run", "apii"], "Did you mean 'api'?"),
+        (vec!["start", "@backnd"], "Did you mean 'backend'?"),
+        (vec!["start", "--dry-run", "@nothing"], "Tags in this config: @backend"),
+        (vec!["restart", "@backnd"], "No service has the tag '@backnd'"),
+        (vec!["stop", "@backnd"], "No service has the tag '@backnd'"),
+    ] {
+        let output = fed(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} succeeded");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+
+    let output = fed(&["start", "--dry-run", "@backend"]);
+    assert!(output.status.success(), "{output:?}");
+}
