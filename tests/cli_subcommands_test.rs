@@ -1978,3 +1978,36 @@ fn a_missing_working_directory_is_named() {
         }
     }
 }
+
+#[test]
+fn missing_startup_message_is_only_mentioned_by_validate() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "services:\n  web:\n    process: exec sleep 300\nentrypoint: web\n",
+    )
+    .unwrap();
+    let fed = |command: &str| {
+        let output = Command::new(fed_binary())
+            .args(["-w", temp_dir.path().to_str().unwrap(), command])
+            .env("HOME", temp_dir.path())
+            .env("FED_STACK_REGISTRY_DIR", temp_dir.path().join("stacks"))
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed");
+        assert!(output.status.success(), "{output:?}");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    let validate = fed("validate");
+    assert_eq!(validate.matches("startup_message").count(), 1, "{validate}");
+
+    for command in ["start", "status", "stop"] {
+        let text = fed(command);
+        assert!(!text.contains("startup_message"), "{command}: {text}");
+    }
+}

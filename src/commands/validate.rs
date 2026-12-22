@@ -111,6 +111,18 @@ pub async fn run_validate(
 
     out.success("Configuration is valid\n");
 
+    for name in config.entrypoint.iter().chain(&config.entrypoints) {
+        if let Some(service) = config.services.get(name)
+            && service.startup_message.is_none()
+            && !service.compose_imported
+        {
+            out.status(&format!(
+                "Tip: give '{name}' a `startup_message:`, such as \"http://localhost:{{{{PORT}}}}\", \
+                 and `fed start` prints where to find it."
+            ));
+        }
+    }
+
     report_defaults(&config, out);
 
     // Show summary

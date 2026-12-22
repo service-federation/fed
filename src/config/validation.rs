@@ -2,17 +2,6 @@ use super::{Config, HealthCheck, RestartPolicy, ServiceType, parse_duration_stri
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
-/// Whether `entrypoint` has not been warned about yet. One command can load and
-/// validate the config several times, and the warning is only useful once.
-fn first_time_warned(entrypoint: &str) -> bool {
-    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    WARNED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(entrypoint.to_string())
-}
-
 impl Config {
     /// Validate a service that declares `variants:`.
     ///
@@ -157,29 +146,6 @@ impl Config {
                     "Entrypoint '{}' references non-existent service",
                     ep
                 )));
-            }
-        }
-
-        // Warn if entrypoint services lack startup_message
-        let mut entrypoint_names: Vec<&str> = Vec::new();
-        if let Some(ref ep) = self.entrypoint {
-            entrypoint_names.push(ep);
-        }
-        for ep in &self.entrypoints {
-            entrypoint_names.push(ep);
-        }
-        for ep_name in &entrypoint_names {
-            if let Some(service) = self.services.get(*ep_name)
-                && service.startup_message.is_none()
-                && !service.compose_imported
-                && first_time_warned(ep_name)
-            {
-                eprintln!(
-                    "Warning: Entrypoint service '{}' has no startup_message.\n\
-                                  Without this, isolated mode won't show where to access the application.\n\
-                                  Add: startup_message: \"http://localhost:{{{{PORT}}}}\"",
-                    ep_name
-                );
             }
         }
 
