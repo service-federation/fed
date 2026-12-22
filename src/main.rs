@@ -803,6 +803,7 @@ async fn run() -> anyhow::Result<()> {
                 .run_context(run_context.clone())
                 .randomize_ports(randomize)
                 .replace_mode(replace)
+                .supervisor_was_running(refresh_supervisor && previous_supervisor)
                 .dry_run(dry_run)
                 .auto_resolve_conflicts(auto_resolve)
                 .readonly(readonly)

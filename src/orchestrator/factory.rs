@@ -597,6 +597,18 @@ impl Orchestrator {
 
     /// Remove a service from the state tracker, logging on failure.
     async fn unregister_stale_service(&self, service_name: &str) {
+        // It may have crashed just now, with a supervisor about to restart it.
+        if self.has_restart_policy(service_name)
+            && crate::orchestrator::supervisor::live_supervisor_pid(&self.work_dir).is_some()
+            && self
+                .state_tracker
+                .read()
+                .await
+                .is_desired_running(service_name)
+                .await
+        {
+            return;
+        }
         if let Err(e) = self
             .state_tracker
             .write()

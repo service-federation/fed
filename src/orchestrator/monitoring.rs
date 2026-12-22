@@ -492,6 +492,41 @@ pub(super) fn should_restart_service(
     }
 }
 
+/// Record the new process or container of a restarted service, so that other
+/// `fed` commands can find it and stop it.
+pub(super) async fn record_restarted(
+    name: &str,
+    manager: &dyn ServiceManager,
+    tracker: &mut StateTracker,
+) {
+    if let Err(e) = tracker.revive_stale_service(name).await {
+        tracing::warn!("Failed to update status for restarted '{}': {}", name, e);
+    }
+    if let Some(pid) = manager.get_pid()
+        && let Err(e) = tracker.update_service_pid(name, pid).await
+    {
+        tracing::warn!("Failed to update PID for restarted '{}': {}", name, e);
+    }
+    if let Some(container_id) = manager.get_container_id()
+        && let Err(e) = tracker
+            .update_service_container_id(name, container_id)
+            .await
+    {
+        tracing::warn!(
+            "Failed to update container ID for restarted '{}': {}",
+            name,
+            e
+        );
+    }
+    if let (Some(host_pid), Some(attach_socket)) = (manager.get_host_pid(), manager.attach_socket())
+        && let Err(e) = tracker
+            .update_service_host(name, host_pid, attach_socket)
+            .await
+    {
+        tracing::warn!("Failed to update host for restarted '{}': {}", name, e);
+    }
+}
+
 /// Restart a single service with backoff delay.
 ///
 /// # Returns
@@ -602,30 +637,7 @@ async fn restart_single_service(
                     }
                     return false;
                 }
-                if let Some(pid) = manager.get_pid()
-                    && let Err(e) = tracker.update_service_pid(name, pid).await
-                {
-                    tracing::warn!("Failed to update PID for restarted '{}': {}", name, e);
-                }
-                if let Some(container_id) = manager.get_container_id()
-                    && let Err(e) = tracker
-                        .update_service_container_id(name, container_id)
-                        .await
-                {
-                    tracing::warn!(
-                        "Failed to update container ID for restarted '{}': {}",
-                        name,
-                        e
-                    );
-                }
-                if let (Some(host_pid), Some(attach_socket)) =
-                    (manager.get_host_pid(), manager.attach_socket())
-                    && let Err(e) = tracker
-                        .update_service_host(name, host_pid, attach_socket)
-                        .await
-                {
-                    tracing::warn!("Failed to update host for restarted '{}': {}", name, e);
-                }
+                record_restarted(name, manager.as_ref(), &mut tracker).await;
             }
             if let Err(e) = tracker.save().await {
                 tracing::warn!("Failed to save state after restarting '{}': {}", name, e);
@@ -1026,7 +1038,15 @@ async fn handle_dependency_health_propagation(
                                     e,
                                 );
                             } else {
+                                // Not meant to be running any more, so no
+                                // later supervisor brings it back.
                                 let mut tracker = state_tracker.write().await;
+                                let _ = tracker
+                                    .set_desired_state(
+                                        dependent_name,
+                                        crate::state::DesiredState::Stopped,
+                                    )
+                                    .await;
                                 let _ = tracker
                                     .update_service_status(dependent_name, Status::Stopped)
                                     .await;

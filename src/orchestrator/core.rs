@@ -116,6 +116,9 @@ pub struct Orchestrator {
     pub startup_timeout: Duration,
     /// Timeout for service stop operations
     pub stop_timeout: Duration,
+    /// A supervisor was running until this command stopped it, to start it
+    /// again afterwards.
+    pub(super) supervisor_was_running: bool,
     /// Guard to ensure cleanup runs exactly once
     cleanup_started: AtomicBool,
     /// Guard to ensure `stop_monitoring_only` runs exactly once. Separate
@@ -202,6 +205,7 @@ impl Orchestrator {
             startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            supervisor_was_running: false,
             cleanup_started: AtomicBool::new(false),
             monitoring_stop_started: AtomicBool::new(false),
             randomize_ports: false,
@@ -242,6 +246,7 @@ impl Orchestrator {
             startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            supervisor_was_running: false,
             cleanup_started: AtomicBool::new(false),
             monitoring_stop_started: AtomicBool::new(false),
             randomize_ports: false,
@@ -284,6 +289,7 @@ impl Orchestrator {
             startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            supervisor_was_running: false,
             cleanup_started: AtomicBool::new(false),
             monitoring_stop_started: AtomicBool::new(false),
             randomize_ports: false,
@@ -682,6 +688,16 @@ impl Orchestrator {
         ports
     }
 
+    /// Whether this service has a `restart:` policy, so that a supervisor
+    /// brings it back after a crash.
+    pub(super) fn has_restart_policy(&self, service_id: &str) -> bool {
+        self.config
+            .services
+            .get(self.service_name_of(service_id))
+            .and_then(|s| s.restart.as_ref())
+            .is_some_and(|policy| !matches!(policy, RestartPolicy::No))
+    }
+
     /// Lightweight initialization for read-only commands (status, logs).
     ///
     /// Unlike [`Orchestrator::initialize`], this skips parameter resolution, Docker orphan cleanup,
@@ -778,6 +794,14 @@ impl Orchestrator {
         // newly stale too; unregistering it here would leave a Stopped manager
         // that the monitoring loop permanently skips.
         newly_stale.extend(self.create_services_for_supervisor().await?);
+        // Rows that another command marked stale, and kept for us.
+        newly_stale.extend(
+            self.state_tracker
+                .read()
+                .await
+                .stale_desired_running_services()
+                .await?,
+        );
         self.create_health_checkers().await;
         newly_stale.sort();
         newly_stale.dedup();
@@ -870,46 +894,13 @@ impl Orchestrator {
                             e
                         );
                     }
-                    // The row's `status` column is still 'stale' — this
-                    // pass is exactly what just marked it so, before
-                    // discovering it should come back. Left uncorrected,
-                    // `get_services()`'s stale filter (`service_crud.rs`)
-                    // would hide this row from every future command
-                    // (`fed status`, the next `fed start`, even this same
-                    // supervisor's own next `mark_dead_services` sweep)
-                    // forever, despite the service being alive and
-                    // supervised again right now.
-                    if let Err(e) = tracker
-                        .update_service_status(service_name, Status::Running)
-                        .await
-                    {
-                        tracing::warn!(
-                            "Supervisor attach: failed to clear stale status for '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
                     let manager = manager_arc.lock().await;
-                    if let Some(pid) = manager.get_pid()
-                        && let Err(e) = tracker.update_service_pid(service_name, pid).await
-                    {
-                        tracing::warn!(
-                            "Supervisor attach: failed to update PID for '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
-                    if let Some(container_id) = manager.get_container_id()
-                        && let Err(e) = tracker
-                            .update_service_container_id(service_name, container_id)
-                            .await
-                    {
-                        tracing::warn!(
-                            "Supervisor attach: failed to update container ID for '{}': {}",
-                            service_name,
-                            e
-                        );
-                    }
+                    super::monitoring::record_restarted(
+                        service_name,
+                        manager.as_ref(),
+                        &mut tracker,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1042,10 +1033,22 @@ impl Orchestrator {
         self.collect_managed_ports().await;
 
         // Now purge stale services — managed ports have been collected
+        let mut keep = Vec::new();
+        if self.supervisor_was_running
+            || super::supervisor::live_supervisor_pid(&self.work_dir).is_some()
+        {
+            let stale = self
+                .state_tracker
+                .read()
+                .await
+                .stale_desired_running_services()
+                .await?;
+            keep.extend(stale.into_iter().filter(|id| self.has_restart_policy(id)));
+        }
         self.state_tracker
             .write()
             .await
-            .purge_stale_services()
+            .purge_stale_services_except(keep)
             .await?;
 
         // Detect containers for this project that aren't tracked in state DB
@@ -2856,14 +2859,16 @@ impl Orchestrator {
 
         // Clear lock file if all services are stopped
         tracing::debug!("Cleanup: checking state tracker");
-        if self
-            .state_tracker
-            .read()
-            .await
-            .get_services()
-            .await
-            .is_empty()
-        {
+        let all_stopped = {
+            let tracker = self.state_tracker.read().await;
+            // A crashed service that is waiting to be restarted is not stopped.
+            tracker.get_services().await.is_empty()
+                && tracker
+                    .stale_desired_running_services()
+                    .await
+                    .is_ok_and(|waiting| waiting.iter().all(|id| !self.has_restart_policy(id)))
+        };
+        if all_stopped {
             let _ = self.state_tracker.write().await.clear().await;
         }
     }
