@@ -113,3 +113,28 @@ services:
         "literal {{UNEXPANDED}}"
     );
 }
+
+#[test]
+fn generate_commands_run_in_the_project_directory() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(temp_dir.path().join("VERSION"), "1.2.3\n").unwrap();
+    let mut config = support::parse_checked(
+        r#"
+parameters:
+  VERSION: { generate: "cat ./VERSION" }
+  STAMP: { type: secret, generate: "cat ./VERSION" }
+services:
+  web: { process: "echo {{VERSION}} {{STAMP}}" }
+"#,
+    );
+
+    let mut resolver = fed::parameter::Resolver::new();
+    resolver.set_work_dir(temp_dir.path());
+    resolver.resolve_parameters(&mut config).unwrap();
+
+    let resolved = resolver.resolve_config(&config).unwrap();
+    assert_eq!(
+        resolved.services["web"].process.as_deref(),
+        Some("echo 1.2.3 1.2.3")
+    );
+}

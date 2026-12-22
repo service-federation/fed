@@ -13,6 +13,7 @@ use crate::config::Parameter;
 use crate::error::{Error, Result};
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Result of resolving a single parameter's generate command.
@@ -95,8 +96,15 @@ pub fn topological_sort(params: &HashMap<String, Parameter>) -> Result<Vec<Strin
 
 /// Execute a generate command, interpolating `{{PARAM}}` references
 /// from already-resolved values.
-pub fn run_generate_command(command: &str, resolved: &HashMap<String, String>) -> Result<String> {
-    run_command(command, resolved, &HashSet::new())
+///
+/// The command runs in `work_dir`, like a service of the project, so that it
+/// reads the project's files wherever fed was called from.
+pub fn run_generate_command(
+    command: &str,
+    resolved: &HashMap<String, String>,
+    work_dir: Option<&Path>,
+) -> Result<String> {
+    run_command(command, resolved, &HashSet::new(), work_dir)
 }
 
 /// [`run_generate_command`] where the values of the names in `as_data` are
@@ -105,16 +113,19 @@ fn run_command(
     command: &str,
     resolved: &HashMap<String, String>,
     as_data: &HashSet<String>,
+    work_dir: Option<&Path>,
 ) -> Result<String> {
     // Interpolate {{PARAM}} references.
     let (template, variables) = use_variables(command, resolved, as_data);
     let interpolated = crate::parameter::Resolver::resolve_template_static(&template, resolved)?;
 
     // Run via sh -c, capture stdout.
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&interpolated)
-        .envs(variables)
+    let mut shell = std::process::Command::new("sh");
+    shell.arg("-c").arg(&interpolated).envs(variables);
+    if let Some(dir) = work_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        shell.current_dir(dir);
+    }
+    let output = shell
         .output()
         .map_err(|e| Error::TemplateResolution(format!("Failed to run generate command: {e}")))?;
 
@@ -277,8 +288,15 @@ pub fn resolve_generate_params(
     params: &HashMap<String, Parameter>,
     existing_values: &HashMap<String, String>,
     resolved_so_far: &HashMap<String, String>,
+    work_dir: Option<&Path>,
 ) -> Result<Vec<GenerateResult>> {
-    resolve_with_data(params, existing_values, resolved_so_far, &HashSet::new())
+    resolve_with_data(
+        params,
+        existing_values,
+        resolved_so_far,
+        &HashSet::new(),
+        work_dir,
+    )
 }
 
 /// [`resolve_generate_params`] where the values of the names in `as_data`, such
@@ -288,6 +306,7 @@ pub(crate) fn resolve_with_data(
     existing_values: &HashMap<String, String>,
     resolved_so_far: &HashMap<String, String>,
     as_data: &HashSet<String>,
+    work_dir: Option<&Path>,
 ) -> Result<Vec<GenerateResult>> {
     let order = topological_sort(params)?;
 
@@ -328,7 +347,7 @@ pub(crate) fn resolve_with_data(
         };
 
         if should_generate {
-            let value = run_command(cmd, &resolved, as_data)?;
+            let value = run_command(cmd, &resolved, as_data, work_dir)?;
             resolved.insert(name.clone(), value.clone());
             invalidated.insert(name.clone());
             results.push(GenerateResult {
@@ -376,7 +395,8 @@ mod tests {
         let resolved = HashMap::from([("KEY".to_string(), "abc123".to_string())]);
         let as_data = HashSet::from(["KEY".to_string()]);
 
-        let value = run_command("cat <<'EOF'\nkey={{KEY}}\nEOF\n", &resolved, &as_data).unwrap();
+        let value =
+            run_command("cat <<'EOF'\nkey={{KEY}}\nEOF\n", &resolved, &as_data, None).unwrap();
 
         assert_eq!(value, "key=abc123");
     }
@@ -388,7 +408,7 @@ mod tests {
         let as_data = HashSet::from(["KEY".to_string()]);
         for start in ["<<EOF", "<<'EOF'", "<< \"EOF\"", "<<\\EOF", "<<-EOF"] {
             let command = format!("cat {start}\nit's {{{{KEY}}}}!\nEOF\nprintf '%s' {{{{KEY}}}}");
-            let value = run_command(&command, &resolved, &as_data).unwrap();
+            let value = run_command(&command, &resolved, &as_data, None).unwrap();
             assert_eq!(value, format!("it's {secret}!\n{secret}"), "{start}");
         }
     }
@@ -458,7 +478,7 @@ mod tests {
     #[test]
     fn run_simple_command() {
         let resolved = HashMap::new();
-        let value = run_generate_command("echo hello", &resolved).unwrap();
+        let value = run_generate_command("echo hello", &resolved, None).unwrap();
         assert_eq!(value, "hello");
     }
 
@@ -466,21 +486,21 @@ mod tests {
     fn run_command_with_interpolation() {
         let mut resolved = HashMap::new();
         resolved.insert("NAME".to_string(), "world".to_string());
-        let value = run_generate_command("echo hello-{{NAME}}", &resolved).unwrap();
+        let value = run_generate_command("echo hello-{{NAME}}", &resolved, None).unwrap();
         assert_eq!(value, "hello-world");
     }
 
     #[test]
     fn run_failing_command_returns_error() {
         let resolved = HashMap::new();
-        let result = run_generate_command("false", &resolved);
+        let result = run_generate_command("false", &resolved, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn run_command_captures_only_stdout() {
         let resolved = HashMap::new();
-        let value = run_generate_command("echo stdout; echo stderr >&2", &resolved).unwrap();
+        let value = run_generate_command("echo stdout; echo stderr >&2", &resolved, None).unwrap();
         assert_eq!(value, "stdout");
     }
 
@@ -491,7 +511,7 @@ mod tests {
         // nor through the child's stderr.
         let mut resolved = HashMap::new();
         resolved.insert("SEED".to_string(), "supersecret".to_string());
-        let err = run_generate_command("echo {{SEED}} >&2; false {{SEED}}", &resolved)
+        let err = run_generate_command("echo {{SEED}} >&2; false {{SEED}}", &resolved, None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -506,7 +526,7 @@ mod tests {
     fn failing_non_interpolating_command_keeps_stderr() {
         // No interpolation → stderr can't carry a resolved secret, so keep it.
         let resolved = HashMap::new();
-        let err = run_generate_command("echo diagnostic >&2; false", &resolved)
+        let err = run_generate_command("echo diagnostic >&2; false", &resolved, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("diagnostic"), "stderr wrongly dropped: {err}");
@@ -526,7 +546,7 @@ mod tests {
         let existing = HashMap::new(); // Fresh install.
         let resolved = HashMap::new();
 
-        let results = resolve_generate_params(&params, &existing, &resolved).unwrap();
+        let results = resolve_generate_params(&params, &existing, &resolved, None).unwrap();
 
         assert_eq!(results.len(), 2);
         assert!(results[0].was_generated);
@@ -549,7 +569,7 @@ mod tests {
         existing.insert("B".to_string(), "old-b".to_string());
         let resolved = HashMap::new();
 
-        let results = resolve_generate_params(&params, &existing, &resolved).unwrap();
+        let results = resolve_generate_params(&params, &existing, &resolved, None).unwrap();
 
         assert!(!results[0].was_generated); // A kept.
         assert_eq!(results[0].value, "old-a");
@@ -571,7 +591,7 @@ mod tests {
         existing.insert("B".to_string(), "stale-b".to_string());
         let resolved = HashMap::new();
 
-        let results = resolve_generate_params(&params, &existing, &resolved).unwrap();
+        let results = resolve_generate_params(&params, &existing, &resolved, None).unwrap();
 
         assert!(results[0].was_generated); // A generated.
         assert_eq!(results[0].value, "new-a");
@@ -588,7 +608,7 @@ mod tests {
         existing.insert("HASH".to_string(), "old-hash".to_string());
         let resolved = HashMap::new();
 
-        let results = resolve_generate_params(&params, &existing, &resolved).unwrap();
+        let results = resolve_generate_params(&params, &existing, &resolved, None).unwrap();
 
         assert!(results[0].was_generated); // Non-secret always recomputes.
         assert_eq!(results[0].value, "abc123");
@@ -608,8 +628,19 @@ mod tests {
         let mut resolved = HashMap::new();
         resolved.insert("DB_PORT".to_string(), "5432".to_string());
 
-        let results = resolve_generate_params(&params, &existing, &resolved).unwrap();
+        let results = resolve_generate_params(&params, &existing, &resolved, None).unwrap();
 
         assert_eq!(results[0].value, "postgres://localhost:5432/db");
+    }
+
+    #[test]
+    fn a_generate_command_runs_in_the_work_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("VERSION"), "1.2.3\n").unwrap();
+
+        let value =
+            run_generate_command("cat ./VERSION", &HashMap::new(), Some(dir.path())).unwrap();
+
+        assert_eq!(value, "1.2.3");
     }
 }
