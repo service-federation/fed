@@ -673,14 +673,21 @@ impl Orchestrator {
     /// Lightweight initialization for read-only commands (status, logs).
     ///
     /// Unlike [`Orchestrator::initialize`], this skips parameter resolution, Docker orphan cleanup,
-    /// external service expansion, and profile filtering. It only loads state,
-    /// builds the dependency graph, and creates+restores service managers.
+    /// and profile filtering. It only loads state, adds the services of imports
+    /// that are already on disk, builds the dependency graph, and
+    /// creates+restores service managers.
     ///
     /// This prevents `fed status` from hanging on interactive port prompts or
     /// from showing all services as Stopped due to re-creating managers from scratch.
     pub async fn initialize_readonly(&mut self) -> Result<()> {
         // Initialize state tracker (loads existing DB)
         self.state_tracker.write().await.initialize().await?;
+
+        // Imported services are found in state under the names expansion gives
+        // them. This reads their definitions and nothing more.
+        self.config =
+            ExternalServiceExpander::new(&self.config, &self.resolver, self.work_dir.clone())
+                .expand_present();
 
         // Build dependency graph from unresolved config
         self.build_dependency_graph()?;
