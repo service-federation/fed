@@ -13,12 +13,22 @@
 //! 5. Import the target service and its dependencies with namespacing
 //! 6. Adjust paths and dependencies for the imported services
 
-use crate::config::{Config, DependsOn, HealthCheck, Parser, Service};
+use crate::config::{Config, Dependency, DependsOn, HealthCheck, Parser, Service, ServiceType};
 use crate::dependency::GitOperations;
 use crate::error::{Error, Result};
 use crate::parameter::Resolver;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The config that declares an import, which is what its names refer to.
+#[derive(Clone, Copy)]
+struct Declaring<'a> {
+    dependencies: &'a HashMap<String, Dependency>,
+    /// Relative `file://` repositories are found from here.
+    dir: &'a Path,
+    /// What the import's `parameters:` templates may refer to.
+    parameters: &'a HashMap<String, String>,
+}
 
 /// Expands external services into the parent configuration.
 ///
@@ -66,8 +76,17 @@ impl<'a> ExternalServiceExpander<'a> {
                 );
                 continue;
             }
-            self.expand_single_service(&mut config, &service_name, &service_config)
-                .await?;
+            self.expand_single_service(
+                &mut config,
+                &service_name,
+                &service_config,
+                Declaring {
+                    dependencies: &self.config.dependencies,
+                    dir: &self.work_dir,
+                    parameters: self.resolver.get_resolved_parameters(),
+                },
+                &mut Vec::new(),
+            )?;
         }
 
         Ok(config)
@@ -78,17 +97,23 @@ impl<'a> ExternalServiceExpander<'a> {
         self.config
             .services
             .iter()
-            .filter(|(_, service)| service.service_type() == crate::config::ServiceType::External)
+            .filter(|(_, service)| service.service_type() == ServiceType::External)
             .map(|(name, service)| (name.clone(), service.clone()))
             .collect()
     }
 
-    /// Expand a single external service into the config
-    async fn expand_single_service(
+    /// Expand a single external service into the config.
+    ///
+    /// An imported service may itself be an import, declared by the library
+    /// it came from. `chain` holds the imports that led here, so that two
+    /// libraries importing each other end in an error.
+    fn expand_single_service(
         &self,
         config: &mut Config,
         service_name: &str,
         service_config: &Service,
+        declaring: Declaring<'_>,
+        chain: &mut Vec<(PathBuf, String)>,
     ) -> Result<()> {
         // Get dependency info
         let dep_name = service_config.dependency.as_ref().ok_or_else(|| {
@@ -98,7 +123,7 @@ impl<'a> ExternalServiceExpander<'a> {
             ))
         })?;
 
-        let dependency = config.dependencies.get(dep_name).ok_or_else(|| {
+        let dependency = declaring.dependencies.get(dep_name).ok_or_else(|| {
             Error::Config(format!(
                 "Dependency '{}' not found for service '{}'",
                 dep_name, service_name
@@ -106,13 +131,14 @@ impl<'a> ExternalServiceExpander<'a> {
         })?;
 
         // Clone/update the external repo
-        let target_path = self.resolve_dependency_path(dep_name, dependency)?;
+        let target_path = self.resolve_dependency_path(dep_name, dependency, declaring.dir)?;
 
         // Load external config
         let external_config = self.load_external_config(&target_path)?;
 
         // Build parameter mapping from parent to external
-        let parameter_mapping = self.build_parameter_mapping(service_config)?;
+        let parameter_mapping =
+            self.build_parameter_mapping(service_config, declaring.parameters)?;
 
         // Get the target service name in external config
         let target_service_name = service_config.service.as_ref().ok_or_else(|| {
@@ -142,6 +168,20 @@ impl<'a> ExternalServiceExpander<'a> {
             )));
         }
 
+        let identity = (
+            target_path
+                .canonicalize()
+                .unwrap_or_else(|_| target_path.clone()),
+            target_service_name.clone(),
+        );
+        if chain.contains(&identity) {
+            return Err(Error::Config(format!(
+                "Service '{}' imports '{}' from dependency '{}', which imports it again. Remove one of the two imports",
+                service_name, target_service_name, dep_name
+            )));
+        }
+        chain.push(identity);
+
         // Collect all services to import (target + dependencies)
         let services_to_import =
             collect_service_dependencies(&external_config, target_service_name);
@@ -162,10 +202,29 @@ impl<'a> ExternalServiceExpander<'a> {
                     &parameter_mapping,
                 )?;
 
-                config.services.insert(namespaced_name, adjusted_service);
+                let is_import = adjusted_service.service_type() == ServiceType::External;
+                config
+                    .services
+                    .insert(namespaced_name.clone(), adjusted_service.clone());
+
+                // The library's own imports are read relative to the library.
+                if is_import {
+                    self.expand_single_service(
+                        config,
+                        &namespaced_name,
+                        &adjusted_service,
+                        Declaring {
+                            dependencies: &external_config.dependencies,
+                            dir: &target_path,
+                            parameters: &parameter_mapping,
+                        },
+                        chain,
+                    )?;
+                }
             }
         }
 
+        chain.pop();
         Ok(())
     }
 
@@ -173,11 +232,12 @@ impl<'a> ExternalServiceExpander<'a> {
     fn resolve_dependency_path(
         &self,
         dep_name: &str,
-        dependency: &crate::config::Dependency,
+        dependency: &Dependency,
+        declaring_dir: &Path,
     ) -> Result<PathBuf> {
         if dependency.repo.starts_with("file://") {
             let relative_path = dependency.repo.trim_start_matches("file://");
-            Ok(self.work_dir.join(relative_path))
+            Ok(declaring_dir.join(relative_path))
         } else {
             let cache_dir = self.work_dir.join(".service-federation/dependencies");
             std::fs::create_dir_all(&cache_dir)?;
@@ -216,13 +276,17 @@ impl<'a> ExternalServiceExpander<'a> {
     }
 
     /// Build parameter mapping from parent templates to resolved values
-    fn build_parameter_mapping(&self, service_config: &Service) -> Result<HashMap<String, String>> {
+    fn build_parameter_mapping(
+        &self,
+        service_config: &Service,
+        parameters: &HashMap<String, String>,
+    ) -> Result<HashMap<String, String>> {
         let mut parameter_mapping = HashMap::new();
 
         for (external_param, parent_template) in &service_config.parameters {
             let resolved_value = self
                 .resolver
-                .resolve_template(parent_template, self.resolver.get_resolved_parameters())?;
+                .resolve_template(parent_template, parameters)?;
             parameter_mapping.insert(external_param.clone(), resolved_value);
         }
 
@@ -523,5 +587,95 @@ mod tests {
             expanded.services.contains_key("imported:helper"),
             "expected the unexposed transitive dependency 'helper' to be imported alongside the exposed target"
         );
+    }
+
+    fn write_repo(root: &Path, dir_name: &str, yaml: &str) {
+        let repo_dir = root.join(dir_name);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("fed.yaml"), yaml).unwrap();
+    }
+
+    #[tokio::test]
+    async fn imports_declared_by_a_library_are_followed_from_the_library() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        write_repo(
+            temp_dir.path(),
+            "libs/web",
+            r#"
+dependencies: { logs: { repo: "file://../logs" } }
+services:
+  web:
+    expose: true
+    process: echo web
+    depends_on: [log]
+  log:
+    dependency: logs
+    service: collector
+    parameters: { LEVEL: "{{LEVEL}}" }
+"#,
+        );
+        write_repo(
+            temp_dir.path(),
+            "libs/logs",
+            r#"
+services:
+  store: { process: echo store }
+  collector:
+    expose: true
+    process: echo {{LEVEL}}
+    depends_on: [store]
+"#,
+        );
+
+        let mut config = make_importer_config("libs/web");
+        let imported = config.services.get_mut("imported").unwrap();
+        imported.service = Some("web".to_string());
+        imported
+            .parameters
+            .insert("LEVEL".to_string(), "debug".to_string());
+
+        let resolver = Resolver::new();
+        let expanded =
+            ExternalServiceExpander::new(&config, &resolver, temp_dir.path().to_path_buf())
+                .expand()
+                .await
+                .unwrap();
+
+        let log = &expanded.services["imported:log"];
+        assert_eq!(log.process.as_deref(), Some("echo debug"));
+        assert_eq!(log.depends_on[0].service_name(), "imported:log:store");
+        assert!(expanded.services.contains_key("imported:log:store"));
+    }
+
+    #[tokio::test]
+    async fn libraries_importing_each_other_are_an_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for (name, other) in [("one", "two"), ("two", "one")] {
+            write_repo(
+                temp_dir.path(),
+                name,
+                &format!(
+                    r#"
+dependencies: {{ other: {{ repo: "file://../{other}" }} }}
+services:
+  target:
+    expose: true
+    process: echo target
+    depends_on: [back]
+  back: {{ dependency: other, service: target }}
+"#
+                ),
+            );
+        }
+
+        let config = make_importer_config("one");
+        let resolver = Resolver::new();
+        let error = ExternalServiceExpander::new(&config, &resolver, temp_dir.path().to_path_buf())
+            .expand()
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("imports it again"), "{error}");
     }
 }
