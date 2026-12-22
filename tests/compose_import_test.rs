@@ -81,6 +81,14 @@ impl Checkout {
         text
     }
 
+    /// Matches the containers that Compose runs for this checkout.
+    fn label(&self) -> String {
+        format!(
+            "label=com.docker.compose.project.working_dir={}",
+            self.0.path().canonicalize().unwrap().display()
+        )
+    }
+
     fn port(&self) -> String {
         let list = self.fed(&["ports", "list"]);
         let line = list.lines().find(|line| line.ends_with("DB_PORT")).unwrap();
@@ -223,7 +231,7 @@ entrypoint: db
     let broken = fs::read_to_string(&compose)
         .unwrap()
         .replace(r#""redis-cli", "ping"]"#, r#""no-such-tool"]"#)
-        .replace("name: unused", "");
+        .replace(r#"["data:/data"]"#, "[]");
     fs::write(&compose, broken).unwrap();
 
     let started = checkout.fed(&["start"]);
@@ -295,15 +303,15 @@ entrypoints: [db, own]
     assert!(left.lines().any(|volume| volume == mine), "{left}");
     checkout.fed(&["start", "db"]);
     assert_eq!(checkout.redis(&["get", "owner"]), "checkout");
-    let project = docker(&[
-        "ps",
-        "--filter",
-        "publish=26381",
+    let container = docker(&["ps", "-q", "--filter", &checkout.label()]);
+    let volume = docker(&[
+        "inspect",
         "--format",
-        r#"{{.Label "com.docker.compose.project"}}"#,
+        "{{range .Mounts}}{{.Name}}{{end}}",
+        &container,
     ]);
     checkout.fed(&["stop"]);
-    docker(&["volume", "rm", &format!("{project}_data")]);
+    assert_eq!(docker(&["volume", "rm", &volume]), volume);
 }
 
 /// The volume of the `own` service outside isolation.
@@ -373,11 +381,7 @@ services:
         assert_eq!(state, "running", "{service} in {status:#}");
     }
 
-    let label = format!(
-        "label=com.docker.compose.project.working_dir={}",
-        checkout.0.path().canonicalize().unwrap().display()
-    );
-    let running = || docker(&["ps", "-q", "--filter", &label]);
+    let running = || docker(&["ps", "-q", "--filter", &checkout.label()]);
     assert!(!running().is_empty());
     checkout.fed(&["stop", "infra/app"]);
     assert!(running().is_empty(), "`fed stop infra/app` must stop it");
