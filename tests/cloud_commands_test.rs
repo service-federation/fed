@@ -117,6 +117,29 @@ fn assert_memory_policy_for_link(cloud_yaml: &str) {
     assert!(!combined.contains("must_not_be_used"), "{combined}");
 }
 
+/// Cached values belong to the project they were fetched from, also when the
+/// cache is too old to say which one that was.
+#[test]
+fn link_to_another_project_removes_the_vault_cache() {
+    let tmp = linked_checkout();
+    let link = |target: &str| {
+        let status = Command::new(fed_binary())
+            .args(["--workdir", tmp.path().to_str().unwrap(), "link", target])
+            .env("HOME", tmp.path())
+            .env_remove("FED_TOKEN")
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success());
+    };
+
+    link("acme/web");
+    assert!(!cache(&tmp).is_empty(), "the same project keeps its cache");
+
+    link("acme/catalog");
+    assert!(cache(&tmp).is_empty());
+}
+
 /// link rejects malformed targets.
 #[test]
 fn test_link_rejects_bad_target() {

@@ -349,6 +349,7 @@ impl Resolver {
         // The env_file key under which the generated secrets file is loaded.
         let generated_env_key = crate::fed_dir::GENERATED_SECRETS_REL.to_string();
         let cache_path = crate::fed_dir::secrets_cache_path(&work_dir);
+        let cache_source = crate::cloud::vault_source(&work_dir);
         let memory_only = self.secret_cache == crate::orchestrator::SecretCacheMode::Memory;
 
         // File-cache safety gate: the cache holds real secret values, so it must
@@ -570,7 +571,11 @@ impl Resolver {
                 );
             }
             if file_cache_usable
-                && let Err(e) = crate::parameter::secret::write_cache_file(&cache_path, &new_cache)
+                && let Err(e) = crate::parameter::secret::write_cache_file(
+                    &cache_path,
+                    cache_source.as_ref(),
+                    &new_cache,
+                )
             {
                 tracing::warn!(
                     "could not cache vault secrets to {}: {}",
@@ -1426,6 +1431,52 @@ mod tests {
             "vault_value",
             "--offline must be served from .fed/secrets.cache.env"
         );
+    }
+
+    #[test]
+    fn linking_to_another_project_does_not_serve_the_previous_ones_cache() {
+        use crate::config::{Config, Parameter};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join(".fed")).unwrap();
+        let link = |project: &str| {
+            std::fs::write(
+                temp_dir.path().join(".fed/cloud.yaml"),
+                format!("org: acme\nproject: {project}\nsecret_cache: file\n"),
+            )
+            .unwrap();
+        };
+        let resolve = |offline: bool| {
+            let mut config = Config::default();
+            config.parameters.insert(
+                "API_KEY".to_string(),
+                Parameter {
+                    param_type: Some("secret".to_string()),
+                    source: Some("manual".to_string()),
+                    ..Default::default()
+                },
+            );
+            let mut resolver = Resolver::new();
+            resolver.set_work_dir(temp_dir.path());
+            resolver.set_secret_cache(crate::orchestrator::SecretCacheMode::File);
+            resolver.set_offline(offline);
+            if !offline {
+                resolver.set_test_vault_values(HashMap::from([(
+                    "API_KEY".to_string(),
+                    "from-web".to_string(),
+                )]));
+            }
+            resolver.resolve_parameters(&mut config)
+        };
+
+        link("web");
+        resolve(false).unwrap();
+        resolve(true).unwrap();
+
+        link("catalog");
+        let err = resolve(true).unwrap_err().to_string();
+        assert!(err.contains("API_KEY"), "got: {err}");
     }
 
     #[test]
