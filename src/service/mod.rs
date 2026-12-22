@@ -38,7 +38,6 @@ mod types;
 
 pub use compose::*;
 pub(crate) use docker::docker_container_name;
-pub(crate) use docker::fnv1a_32;
 pub use docker::hash_work_dir;
 pub(crate) use docker::sanitize_container_name_component;
 pub use docker::*;
