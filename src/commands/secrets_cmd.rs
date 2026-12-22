@@ -9,13 +9,6 @@ use fed::cloud;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-fn work_dir(workdir: Option<PathBuf>) -> Result<PathBuf> {
-    Ok(match workdir {
-        Some(d) => d,
-        None => std::env::current_dir()?,
-    })
-}
-
 fn context(work_dir: &Path) -> Result<(cloud::Credentials, cloud::CloudLink)> {
     let Some(creds) = cloud::load_credentials() else {
         bail!("not signed in — run `fed login`");
@@ -28,7 +21,7 @@ fn context(work_dir: &Path) -> Result<(cloud::Credentials, cloud::CloudLink)> {
 
 pub async fn run_secrets(
     cmd: &SecretsCommands,
-    workdir: Option<PathBuf>,
+    work_dir: PathBuf,
     out: &dyn UserOutput,
 ) -> Result<()> {
     match cmd {
@@ -42,7 +35,7 @@ pub async fn run_secrets(
                 );
             }
 
-            let (creds, link) = context(&work_dir(workdir)?)?;
+            let (creds, link) = context(&work_dir)?;
             // Cloud-first and blocking: the user is deliberately asking the
             // cloud, so correctness wins — generous budget + progress hint,
             // never a cache fallback (D5).
@@ -66,7 +59,6 @@ pub async fn run_secrets(
             Ok(())
         }
         SecretsCommands::Set { name } => {
-            let work_dir = work_dir(workdir)?;
             let (creds, link) = context(&work_dir)?;
             // Checked before the prompt, so a typo does not cost a typed value.
             if !cloud::valid_secret_name(name) {
@@ -79,7 +71,6 @@ pub async fn run_secrets(
             Ok(())
         }
         SecretsCommands::Rm { name } => {
-            let work_dir = work_dir(workdir)?;
             let (creds, link) = context(&work_dir)?;
             if !cloud::valid_secret_name(name) {
                 bail!(cloud::INVALID_SECRET_NAME);
