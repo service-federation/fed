@@ -1617,26 +1617,22 @@ async fn run_watch_mode(
                         event.service_name, event.changed_paths.len()));
                     out.status(&format!("  Restarting {}...", event.service_name));
 
-                    // Stop the service
-                    match orchestrator.stop(&event.service_name).await {
-                        Ok(_) => {
-                            match orchestrator.start(&event.service_name).await {
-                                Ok(restart_outcome) if restart_outcome.has_warnings() => {
-                                    out.warning(&format!(
-                                        "  {} restarted, but its healthcheck did not pass in time",
-                                        event.service_name
-                                    ));
-                                }
-                                Ok(_) => {
-                                    out.success(&format!("  {} restarted successfully", event.service_name));
-                                }
-                                Err(e) => {
-                                    out.error(&format!("  Failed to start {}: {}", event.service_name, e));
-                                }
+                    // `restart` also brings back the dependents that stopping the
+                    // service takes down.
+                    match orchestrator.restart(&event.service_name).await {
+                        Ok(outcome) if outcome.has_warnings() => {
+                            for (name, _) in outcome.warnings() {
+                                out.warning(&format!(
+                                    "  {} restarted, but its healthcheck did not pass in time",
+                                    name
+                                ));
                             }
                         }
+                        Ok(_) => {
+                            out.success(&format!("  {} restarted successfully", event.service_name));
+                        }
                         Err(e) => {
-                            out.error(&format!("  Failed to stop {}: {}", event.service_name, e));
+                            out.error(&format!("  Failed to restart {}: {}", event.service_name, e));
                         }
                     }
                 }

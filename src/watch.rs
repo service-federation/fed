@@ -26,7 +26,12 @@
 //!     watch:
 //!       - src/
 //!       - package.json
+//!       - ./config/**/*.yaml
 //! ```
+//!
+//! An entry is a file, a directory, or a glob: `*` and `?` match within one
+//! path segment, `**` matches any number of segments, and `{a,b}` and `[ab]`
+//! work as in a shell.
 
 use crate::config::Config;
 use crate::error::Result;
@@ -34,9 +39,9 @@ use notify_debouncer_full::{
     DebounceEventResult, Debouncer, FileIdMap, new_debouncer,
     notify::{RecursiveMode, Watcher},
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -55,6 +60,109 @@ pub struct WatchMode {
 
 use notify_debouncer_full::notify::RecommendedWatcher;
 
+/// One `cwd` or `watch:` entry of a service.
+struct Watched {
+    /// The file or directory given to the file watcher.
+    root: PathBuf,
+    /// For a glob, what the path below `root` must match.
+    pattern: Option<Regex>,
+    service_name: String,
+}
+
+impl Watched {
+    fn matches(&self, path: &Path) -> bool {
+        // Canonicalize the root too for a consistent comparison.
+        let root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        match path.strip_prefix(&root) {
+            Ok(below) => self
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.is_match(&below.to_string_lossy())),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Turn a `watch:` entry into what to watch. A path that exists is taken
+/// literally, even if it contains characters such as `[`.
+fn parse_watch_entry(work_dir: &Path, entry: &str) -> Option<(PathBuf, Option<Regex>)> {
+    let path = work_dir.join(entry);
+    if path.exists() {
+        return Some((path, None));
+    }
+    let is_glob = |part: &str| part.contains(['*', '?', '[', '{']);
+    if !is_glob(entry) {
+        return None;
+    }
+
+    let mut root = work_dir.to_path_buf();
+    let mut rest = Vec::new();
+    for component in Path::new(entry).components() {
+        let part = component.as_os_str().to_string_lossy();
+        if rest.is_empty() && !is_glob(&part) {
+            root.push(component);
+        } else if component != Component::CurDir {
+            rest.push(part.into_owned());
+        }
+    }
+    if !root.exists() {
+        return None;
+    }
+    let pattern = Regex::new(&glob_to_regex(&rest.join("/"))).ok()?;
+    Some((root, Some(pattern)))
+}
+
+fn glob_to_regex(glob: &str) -> String {
+    let mut regex = String::from("^");
+    let mut chars = glob.chars().peekable();
+    let mut braces = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                // `**/` also matches no directory at all.
+                if chars.next_if_eq(&'/').is_some() {
+                    regex.push_str("(?:[^/]*/)*");
+                } else {
+                    regex.push_str(".*");
+                }
+            }
+            '*' => regex.push_str("[^/]*"),
+            '?' => regex.push_str("[^/]"),
+            '{' => {
+                braces += 1;
+                regex.push_str("(?:");
+            }
+            '}' if braces > 0 => {
+                braces -= 1;
+                regex.push(')');
+            }
+            ',' if braces > 0 => regex.push('|'),
+            '[' => {
+                regex.push('[');
+                if chars.next_if_eq(&'!').is_some() {
+                    regex.push('^');
+                }
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        regex.push(']');
+                        break;
+                    }
+                    if c == '\\' || c == '[' {
+                        regex.push('\\');
+                    }
+                    regex.push(c);
+                }
+            }
+            c => regex.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    regex.push('$');
+    regex
+}
+
 impl WatchMode {
     /// Create a new watch mode instance
     ///
@@ -64,44 +172,48 @@ impl WatchMode {
     pub fn new(config: &Config, work_dir: &Path) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        // Map of paths to service names for quick lookup
-        let mut path_to_services: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut watched = Vec::new();
 
-        // Collect all paths to watch per service
         for (service_name, service) in &config.services {
-            let mut paths_to_watch = Vec::new();
-
             // Watch the service's working directory if it exists
             if let Some(cwd) = &service.cwd {
-                let cwd_path = work_dir.join(cwd);
-                if cwd_path.exists() {
-                    paths_to_watch.push(cwd_path);
+                let root = work_dir.join(cwd);
+                if root.exists() {
+                    watched.push(Watched {
+                        root,
+                        pattern: None,
+                        service_name: service_name.clone(),
+                    });
                 }
             }
 
             // Watch custom paths specified in the service config
-            for watch_path in &service.watch {
-                let watch_path = work_dir.join(watch_path);
-                if watch_path.exists() {
-                    paths_to_watch.push(watch_path);
+            for entry in &service.watch {
+                match parse_watch_entry(work_dir, entry) {
+                    Some((root, pattern)) => watched.push(Watched {
+                        root,
+                        pattern,
+                        service_name: service_name.clone(),
+                    }),
+                    None => tracing::warn!(
+                        "Not watching '{}' for service '{}': no such file, directory or valid \
+                         glob. Fix the `watch:` entry, or create the directory, and start again.",
+                        entry,
+                        service_name
+                    ),
                 }
-            }
-
-            // Register paths for this service
-            for path in paths_to_watch {
-                path_to_services
-                    .entry(path.clone())
-                    .or_default()
-                    .push(service_name.clone());
             }
         }
 
-        // Wrap in Arc to avoid expensive clone (only Arc pointer is cloned)
-        let path_to_services = Arc::new(path_to_services);
+        let roots: HashSet<PathBuf> = watched.iter().map(|w| w.root.clone()).collect();
+        // fed writes its own state and logs here.
+        let fed_dir = work_dir
+            .canonicalize()
+            .unwrap_or_else(|_| work_dir.to_path_buf())
+            .join(".fed");
 
         // Create the debounced file watcher
         let event_tx_clone = event_tx.clone();
-        let path_to_services_clone = Arc::clone(&path_to_services);
 
         // Use 500ms debounce to handle editors with format-on-save that
         // may save the file twice in quick succession (save + format)
@@ -120,25 +232,18 @@ impl WatchMode {
                                 let canonical_path =
                                     path.canonicalize().unwrap_or_else(|_| path.clone());
 
+                                if should_ignore_path(path) || canonical_path.starts_with(&fed_dir)
+                                {
+                                    continue;
+                                }
+
                                 // Find which services this path belongs to
-                                for (watch_path, services) in path_to_services_clone.iter() {
-                                    // Canonicalize watch path too for consistent comparison
-                                    let canonical_watch = watch_path
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| watch_path.clone());
-
-                                    if canonical_path.starts_with(&canonical_watch) {
-                                        // Skip ignored paths
-                                        if should_ignore_path(path) {
-                                            continue;
-                                        }
-
-                                        for service_name in services {
-                                            service_events
-                                                .entry(service_name.clone())
-                                                .or_default()
-                                                .push(path.clone());
-                                        }
+                                for entry in &watched {
+                                    if entry.matches(&canonical_path) {
+                                        service_events
+                                            .entry(entry.service_name.clone())
+                                            .or_default()
+                                            .push(path.clone());
                                     }
                                 }
                             }
@@ -163,7 +268,7 @@ impl WatchMode {
         })?;
 
         // Add all paths to the watcher
-        for path in path_to_services.keys() {
+        for path in &roots {
             debouncer
                 .watcher()
                 .watch(path, RecursiveMode::Recursive)
@@ -287,5 +392,59 @@ mod tests {
         })
         .await
         .expect("source changes should reach the watch restart loop");
+    }
+
+    #[test]
+    fn globs_match_whole_paths() {
+        for (glob, matches, misses) in [
+            (
+                "**/*.ts",
+                &["a.ts", "deep/er/a.ts"][..],
+                &["a.tsx", "a.ts.bak"][..],
+            ),
+            ("*.ts", &["a.ts"], &["deep/a.ts"]),
+            ("**", &["a", "deep/er/a"], &[]),
+            ("**/*.{ts,tsx}", &["a.ts", "d/a.tsx"], &["a.js"]),
+            ("v?/[!x]*.go", &["v1/a.go"], &["v1/x.go", "v10/a.go"]),
+        ] {
+            let regex = Regex::new(&glob_to_regex(glob)).unwrap();
+            for path in matches {
+                assert!(regex.is_match(path), "{glob} should match {path}");
+            }
+            for path in misses {
+                assert!(!regex.is_match(path), "{glob} should not match {path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glob_entries_report_matching_changes_only() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/orders")).unwrap();
+        let mut config = Config::default();
+        config.services.insert(
+            "orders".into(),
+            crate::config::Service {
+                watch: vec!["./src/**/*.ts".into()],
+                ..Default::default()
+            },
+        );
+        let mut watcher = WatchMode::new(&config, temp.path()).unwrap();
+        std::fs::write(temp.path().join("src/orders/notes.md"), "no").unwrap();
+        std::fs::write(temp.path().join("src/orders/index.ts"), "yes").unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), watcher.next_event())
+            .await
+            .expect("a change matching the glob should be reported")
+            .unwrap();
+        assert_eq!(event.service_name, "orders");
+        assert!(
+            event
+                .changed_paths
+                .iter()
+                .all(|path| path.ends_with("src/orders/index.ts")),
+            "{:?}",
+            event.changed_paths
+        );
     }
 }

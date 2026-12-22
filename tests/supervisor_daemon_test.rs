@@ -1108,3 +1108,66 @@ services:
     assert!(logs.status.success(), "{}", combined(&logs));
     assert_eq!(orders_row, None, "the crashed row should be removed");
 }
+
+/// A file change restarts the watched service. Stopping it takes its dependents
+/// down, so the restart has to bring them back.
+#[test]
+fn test_watch_restart_brings_dependents_back() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workdir = temp_dir.path();
+    fs::create_dir(workdir.join("lib")).unwrap();
+    let config_path = create_test_config(
+        &temp_dir,
+        r#"
+services:
+  catalog:
+    process: sleep 347
+    watch: ["lib/**"]
+  web:
+    process: sleep 348
+    depends_on: [catalog]
+"#,
+    );
+
+    // Outside the workspace, so that writing it cannot trigger the watcher.
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let mut watch = Command::new(fed_binary())
+        .arg("-c")
+        .arg(&config_path)
+        .arg("-w")
+        .arg(workdir)
+        .args(["start", "--watch", "web"])
+        .env("FED_NON_INTERACTIVE", "1")
+        .stdout(output.as_file().try_clone().unwrap())
+        .stderr(output.as_file().try_clone().unwrap())
+        .spawn()
+        .expect("failed to spawn fed start --watch");
+
+    let wait_for_output = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if fs::read_to_string(output.path()).unwrap().contains(text) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let ready = wait_for_output("Watching for file changes...");
+    let catalog = service_pid(workdir, "catalog");
+    let web = service_pid(workdir, "web");
+    fs::write(workdir.join("lib/changed.txt"), "new").unwrap();
+    let restarted = wait_for_output("restarted successfully");
+    let catalog_after = service_pid(workdir, "catalog");
+    let web_after = service_pid(workdir, "web");
+
+    let _ = watch.kill();
+    let _ = watch.wait();
+    let _ = run_fed(&config_path, workdir, &["stop"]);
+
+    let log = fs::read_to_string(output.path()).unwrap();
+    assert!(ready && restarted, "{log}");
+    assert_ne!(catalog_after, catalog, "catalog was not restarted\n{log}");
+    assert!(web_after.is_some(), "web was left stopped\n{log}");
+    assert_ne!(web_after, web, "web was not restarted with catalog\n{log}");
+}
