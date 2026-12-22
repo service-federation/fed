@@ -858,7 +858,15 @@ impl ServiceManager for DockerService {
         let container_id = self.container_id.read().clone();
         if let Some(ref id) = container_id {
             // Stop the container
-            if let Err(e) = self.client.stop(id, DOCKER_STOP_TIMEOUT).await {
+            let stopped = if self.config.grace_period.is_some() {
+                let grace = self.config.get_grace_period();
+                self.client
+                    .stop_with_grace(id, grace, DOCKER_STOP_TIMEOUT)
+                    .await
+            } else {
+                self.client.stop(id, DOCKER_STOP_TIMEOUT).await
+            };
+            if let Err(e) = stopped {
                 let mut base = self.base.write();
                 base.set_status(Status::Failing);
                 return Err(e.into());
