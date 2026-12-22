@@ -4,8 +4,8 @@ use crate::config::Service as ServiceConfig;
 use crate::docker::runtime;
 use crate::error::{Error, Result};
 use async_trait::async_trait;
-use parking_lot::RwLock;
-use std::collections::HashMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -254,6 +254,39 @@ impl DockerComposeService {
             &self.scope,
             &self.kept_volumes,
         )
+    }
+
+    /// fed runs Compose under a project name of its own. Someone who ran plain
+    /// `docker compose` before has their data in another volume than the one
+    /// fed is about to create, and an empty database looks like lost data.
+    async fn warn_about_compose_volumes(&self) {
+        // Several services may mount one volume.
+        static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+        let volumes = self.compose_plan.volumes_named_after_project(&self.volumes);
+        if volumes.is_empty() {
+            return;
+        }
+        let docker = crate::docker::DockerClient::new();
+        let Ok(existing) = docker.list_volumes(&[]).await else {
+            return;
+        };
+        let file = self.compose_file.file_name().unwrap_or_default();
+        for (key, old) in volumes {
+            let new = format!("{}_{key}", self.project_name);
+            if existing.contains(&old)
+                && !existing.contains(&new)
+                && SAID.lock().insert(new.clone())
+            {
+                tracing::warn!(
+                    "Plain `docker compose` keeps the data of volume '{key}' in '{old}'. fed \
+                     starts with an empty volume, '{new}', and leaves the old one as it is. To use \
+                     the old data, add `name: {old}` to '{key}' under `volumes:` in {} and run \
+                     `fed restart`.",
+                    file.to_string_lossy()
+                );
+            }
+        }
     }
 
     /// Run a command from [`Self::build_base_command`], with the override on
@@ -580,6 +613,10 @@ impl ServiceManager for DockerComposeService {
                 );
             }
             self.kept_volumes = kept.into_iter().map(|volume| volume.key).collect();
+        }
+
+        if self.scope == ComposeScope::Checkout {
+            self.warn_about_compose_volumes().await;
         }
 
         let mut command = self.build_base_command().await?;

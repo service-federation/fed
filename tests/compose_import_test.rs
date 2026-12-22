@@ -430,3 +430,51 @@ scripts:
     checkout.fed(&["start"]);
     checkout.fed(&["check"]);
 }
+
+/// Removes volumes when a test ends. Declare it before the [`Checkout`], so
+/// that their containers are gone by then.
+struct Volumes(Vec<String>);
+
+impl Drop for Volumes {
+    fn drop(&mut self) {
+        for volume in &self.0 {
+            docker(&["volume", "rm", volume]);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker (CI: cargo test --features docker-tests)
+fn data_from_plain_compose_is_pointed_out_once() {
+    let project = format!("fed-test-shop-{:08x}", rand_suffix());
+    // The volume that `docker compose up` would have left behind.
+    let old = format!("{project}_data");
+    let mut volumes = Volumes(vec![old.clone()]);
+    docker(&["volume", "create", &old]);
+    let checkout = Checkout::new(
+        "unused",
+        Some("compose: [./compose.yaml]\nentrypoint: db\n"),
+    );
+    let compose = format!(
+        "name: {project}\nservices:\n  db:\n    image: redis:7-alpine\n    command: sleep 600\n    volumes: ['data:/data']\nvolumes:\n  data:\n"
+    );
+    fs::write(checkout.0.path().join("compose.yaml"), compose).unwrap();
+
+    let first = checkout.fed(&["start"]);
+    let container = docker(&["ps", "-q", "--filter", &checkout.label()]);
+    let new = docker(&[
+        "inspect",
+        "--format",
+        "{{range .Mounts}}{{.Name}}{{end}}",
+        &container,
+    ]);
+    volumes.0.push(new.clone());
+    assert_ne!(new, old);
+    for said in [&old, &new, &format!("`name: {old}`")] {
+        assert!(first.contains(said.as_str()), "{said} in {first}");
+    }
+
+    checkout.fed(&["stop"]);
+    let second = checkout.fed(&["start"]);
+    assert!(!second.contains(&old), "{second}");
+}
