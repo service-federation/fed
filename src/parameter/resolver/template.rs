@@ -101,6 +101,77 @@ impl Resolver {
         Self::replace_placeholders(template, parameters, true)
     }
 
+    /// Substitute the placeholders that name one of `parameters` and keep any
+    /// other `{{...}}` as written. Fields that fed did not always resolve can
+    /// hold text that means something else there, such as a Go template in
+    /// `command`.
+    fn substitute_known(
+        template: &str,
+        parameters: &HashMap<String, String>,
+        escape: bool,
+    ) -> String {
+        get_template_regex()
+            .replace_all(template, |cap: &regex::Captures| {
+                match parameters.get(cap[1].trim()) {
+                    Some(value) if escape => shell_escape(value),
+                    Some(value) => value.clone(),
+                    None => cap[0].to_string(),
+                }
+            })
+            .into_owned()
+    }
+
+    /// Substitute parameters into `cwd`, `image`, `volumes`, `command`,
+    /// `build` and `clean`.
+    ///
+    /// `build` and `clean` are shell commands and get escaped values. The
+    /// others are used as they are, so escaping would end up in the value. A
+    /// `command` written as one string is split into arguments first, so that
+    /// a value with spaces stays one argument.
+    pub(crate) fn substitute_plain_fields(
+        service: &mut crate::config::Service,
+        parameters: &HashMap<String, String>,
+    ) {
+        use crate::config::{BuildConfig, DockerCommand};
+        let plain = |text: &str| Self::substitute_known(text, parameters, false);
+
+        for text in [&mut service.cwd, &mut service.image].into_iter().flatten() {
+            *text = plain(text);
+        }
+        for volume in &mut service.volumes {
+            *volume = plain(volume);
+        }
+        match &mut service.command {
+            Some(DockerCommand::List(args)) => {
+                for arg in args {
+                    *arg = plain(arg);
+                }
+            }
+            Some(DockerCommand::String(line)) if plain(line) != *line => {
+                // `{{ NAME }}` must not be split at its spaces.
+                let joined = get_template_regex().replace_all(line, |cap: &regex::Captures| {
+                    match cap[1].trim() {
+                        name if parameters.contains_key(name) => format!("{{{{{name}}}}}"),
+                        _ => cap[0].to_string(),
+                    }
+                });
+                // Bad quoting is reported when the command is used.
+                if let Ok(args) = shell_words::split(&joined) {
+                    service.command = Some(DockerCommand::List(
+                        args.iter().map(|arg| plain(arg)).collect(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(BuildConfig::Command(command)) = &mut service.build {
+            *command = Self::substitute_known(command, parameters, true);
+        }
+        if let Some(command) = &mut service.clean {
+            *command = Self::substitute_known(command, parameters, true);
+        }
+    }
+
     /// Convert YAML value to string
     pub(super) fn value_to_string(value: &serde_yaml::Value) -> String {
         match value {
@@ -284,5 +355,64 @@ mod tests {
         let params = HashMap::new();
         let err = Resolver::resolve_template_static("{{MISSING}}", &params).unwrap_err();
         assert!(matches!(err, Error::ParameterNotFound(name) if name == "MISSING"));
+    }
+
+    #[test]
+    fn parameters_are_substituted_into_fields_that_are_not_shell_or_environment() {
+        use crate::config::{BuildConfig, DockerCommand};
+
+        let config = crate::config::Parser::new()
+            .parse_config(
+                r#"
+parameters:
+  MSG: { default: "two words" }
+  TAG: { default: "3" }
+services:
+  list:
+    image: "alpine:{{TAG}}"
+    cwd: "dir-{{TAG}}"
+    volumes: ["data-{{TAG}}:/data"]
+    command: ["echo", "{{MSG}}", "{{.Name}}", "{{json .}}", "{{NOPE}}"]
+    build: "echo {{MSG}} {{.Name}}"
+    clean: "rm -rf {{ TAG }} {{NOPE}}"
+  line:
+    image: alpine
+    command: "--pass {{ MSG }} --format '{{.Name}} {{MSG}}'"
+  untouched:
+    image: alpine
+    command: "--format {{.Name}}"
+"#,
+            )
+            .unwrap();
+
+        let resolved = Resolver::new().resolve_config(&config).unwrap();
+
+        let list = &resolved.services["list"];
+        assert_eq!(list.image.as_deref(), Some("alpine:3"));
+        assert_eq!(list.cwd.as_deref(), Some("dir-3"));
+        assert_eq!(list.volumes, ["data-3:/data"]);
+        assert_eq!(
+            list.command.as_ref().unwrap().to_args().unwrap(),
+            ["echo", "two words", "{{.Name}}", "{{json .}}", "{{NOPE}}"]
+        );
+        assert!(matches!(
+            &list.build,
+            Some(BuildConfig::Command(build)) if build == "echo 'two words' {{.Name}}"
+        ));
+        assert_eq!(list.clean.as_deref(), Some("rm -rf 3 {{NOPE}}"));
+        assert_eq!(
+            resolved.services["line"]
+                .command
+                .as_ref()
+                .unwrap()
+                .to_args()
+                .unwrap(),
+            ["--pass", "two words", "--format", "{{.Name}} two words"]
+        );
+        // A string without parameters stays as it was written.
+        assert!(matches!(
+            &resolved.services["untouched"].command,
+            Some(DockerCommand::String(line)) if line == "--format {{.Name}}"
+        ));
     }
 }
