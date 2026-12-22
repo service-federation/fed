@@ -14,7 +14,7 @@ use crate::config::{
     ComposeImport, ComposeImportOptions, Config, DependencyFailurePolicy, DependsOn, Parameter,
     Service, ServiceType,
 };
-use crate::docker::{FED_MANAGED_LABEL, runtime};
+use crate::docker::{FED_MANAGED_LABEL, FED_SCOPE_LABEL, runtime};
 use crate::error::{Error, Result};
 use crate::package::ServiceMerger;
 use serde_json::{Value, json};
@@ -179,8 +179,14 @@ impl ComposePlan {
                 .collect();
             lines.push(format!("    networks: {}", json!(networks)));
         }
-        if scope_id.is_some() {
-            lines.push(format!("    labels: [{}]", json!(FED_MANAGED_LABEL)));
+        if let Some(id) = scope_id {
+            let mut labels = vec![FED_MANAGED_LABEL.to_string()];
+            // Its containers are named after the project, which says nothing
+            // about the stack to `fed prune`.
+            if self.replicated {
+                labels.push(format!("{FED_SCOPE_LABEL}={id}"));
+            }
+            lines.push(format!("    labels: {}", json!(labels)));
         }
         if scope_id.is_some() && self.has_private_image_tag {
             lines.push("    image: !reset null".to_string());
@@ -1139,6 +1145,23 @@ mod tests {
         let declared = ["127.0.0.1:5432:5432/tcp"];
         let own = override_for(&config, "db", &declared, ComposeScope::Checkout);
         assert_eq!(own, Value::Null);
+    }
+
+    #[test]
+    fn the_containers_of_a_replicated_service_name_their_stack() {
+        let mut model = model();
+        model["services"]["db"]["deploy"] = json!({ "replicas": 2 });
+        let mut config = Config::default();
+        import(&mut config, options(), &model);
+        let scope = ComposeScope::Isolated("iso-1".into());
+        let db = override_for(&config, "db", &[], scope);
+        assert_eq!(
+            db["services"]["db"]["labels"],
+            json!([
+                "com.service-federation.managed=true",
+                "com.service-federation.scope=iso-1"
+            ])
+        );
     }
 
     #[test]

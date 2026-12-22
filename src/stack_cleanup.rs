@@ -28,7 +28,8 @@
 use crate::docker::DockerClient;
 use crate::docker::client::{FedContainer, FedNetwork, FedVolume};
 use crate::stack_registry::{
-    CheckoutState, StackEntry, StackKind, StackRegistry, checkout_state, scope_of_docker_name,
+    CheckoutState, StackEntry, StackKind, StackRegistry, checkout_state, is_valid_scope,
+    scope_of_docker_name,
 };
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -79,7 +80,8 @@ impl Inventory {
     ) -> Self {
         let mut inv = Inventory::default();
         for c in containers {
-            match scope_of_docker_name(&c.name) {
+            let labeled = c.scope.clone().filter(|scope| is_valid_scope(scope));
+            match labeled.or_else(|| scope_of_docker_name(&c.name)) {
                 Some(scope) => inv.group(&scope).containers.push(c),
                 None => inv.unscoped_containers += 1,
             }
@@ -497,6 +499,7 @@ mod tests {
             state: state.to_string(),
             created: Some(Utc::now() - chrono::Duration::days(30)),
             compose_project: None,
+            scope: None,
         }
     }
 
