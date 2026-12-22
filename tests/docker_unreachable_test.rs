@@ -20,6 +20,8 @@ if [ -e "$(dirname "$0")/down" ]; then
   exit 1
 fi
 case "$1" in
+  rm) echo "$*" >> "$(dirname "$0")/removals" ;;
+  ps) echo fed-cache ;;
   run) echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ;;
   inspect) echo true ;;
   compose)
@@ -165,4 +167,34 @@ fn start_fails_when_docker_cannot_confirm_a_tracked_container() {
     assert!(!again.status.success(), "{text}");
     assert!(text.contains("Docker is not reachable"), "{text}");
     assert_eq!(project.tracked(), ["cache"], "{text}");
+}
+
+/// Stopping one service without a config that resolves works from state. The
+/// other containers of the checkout are not orphans.
+#[test]
+fn stopping_one_service_leaves_the_containers_of_others() {
+    let project = Project::new(STACK);
+    let start = project.fed(&["start"]);
+    assert!(start.status.success(), "{}", output_text(&start));
+    let config = project.temp.path().join("fed.yaml");
+    let removals = project.temp.path().join("removals");
+    fs::write(
+        &config,
+        STACK.replace(
+            "    image: redis:7-alpine\n",
+            "    image: redis:7-alpine\n    environment: { TOKEN: '{{MISSING}}' }\n",
+        ),
+    )
+    .unwrap();
+    let _ = fs::remove_file(&removals);
+
+    let stop = project.fed(&["stop", "web"]);
+    let removed = fs::read_to_string(&removals).unwrap_or_default();
+    let tracked = project.tracked();
+    let stop_all = project.fed(&["stop"]);
+
+    assert!(stop.status.success(), "{}", output_text(&stop));
+    assert_eq!(tracked, ["cache", "queue"]);
+    assert_eq!(removed, "", "containers of other services were removed");
+    assert!(stop_all.status.success(), "{}", output_text(&stop_all));
 }
