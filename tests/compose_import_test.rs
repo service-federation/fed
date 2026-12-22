@@ -386,3 +386,47 @@ services:
     checkout.fed(&["stop", "infra/app"]);
     assert!(running().is_empty(), "`fed stop infra/app` must stop it");
 }
+
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker (CI: cargo test --features docker-tests)
+fn containers_reach_each_other_by_container_name_in_isolation() {
+    let name = format!("fed-test-db-{:08x}", rand_suffix());
+    let compose = r#"
+services:
+  db:
+    image: redis:7-alpine
+    container_name: NAME
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+  ping:
+    image: redis:7-alpine
+    command: redis-cli -e -h NAME ping
+    depends_on:
+      db: { condition: service_healthy }
+  app:
+    image: redis:7-alpine
+    command: sleep 600
+    depends_on:
+      ping: { condition: service_completed_successfully }
+"#;
+    let fed_yaml = r#"
+compose: [./compose.yaml]
+entrypoint: app
+scripts:
+  check:
+    isolated: true
+    depends_on: [app]
+    script: 'true'
+"#;
+    let checkout = Checkout::new("unused", Some(fed_yaml));
+    fs::write(
+        checkout.0.path().join("compose.yaml"),
+        compose.replace("NAME", &name),
+    )
+    .unwrap();
+
+    checkout.fed(&["isolate", "enable"]);
+    checkout.fed(&["start"]);
+    checkout.fed(&["check"]);
+}
