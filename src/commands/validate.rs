@@ -105,6 +105,10 @@ pub async fn run_validate(
         profiles,
     )?;
 
+    // Last, on the services that would start. Reports what would otherwise
+    // only fail at `fed start`.
+    fed::parameter::Resolver::check_references(&config, &work_dir)?;
+
     out.success("Configuration is valid\n");
 
     report_defaults(&config, out);
