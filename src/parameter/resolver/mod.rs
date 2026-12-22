@@ -69,6 +69,9 @@ pub fn compute_project_id(work_dir: &Path, isolation_id: Option<&str>) -> String
     id
 }
 
+/// Stands in, in a preview, for a value that only a real start generates.
+const GENERATED_ON_START: &str = "<generated-on-start>";
+
 /// Whether `name` takes its value from a templated default that has not been
 /// resolved yet.
 fn awaits_template(
@@ -156,6 +159,9 @@ pub struct Resolver {
     /// Whether stdin is a TTY (for interactive secret generation prompts).
     is_interactive: bool,
     offline: bool,
+    /// Resolve for `fed start --dry-run`: run no `generate` command and write
+    /// nothing to disk.
+    preview: bool,
     /// Whether fetched team-vault values may use the on-disk offline cache.
     secret_cache: crate::orchestrator::SecretCacheMode,
     /// Test seam: when set, used instead of the real cloud vault lookup.
@@ -205,6 +211,7 @@ impl Resolver {
             prefer_config_defaults: true,
             is_interactive: false,
             offline: false,
+            preview: false,
             secret_cache: crate::orchestrator::SecretCacheMode::default(),
             test_vault_values: None,
             test_vault_failure: None,
@@ -263,6 +270,10 @@ impl Resolver {
     /// (`Orchestrator::current_run_context`).
     pub fn get_is_interactive(&self) -> bool {
         self.is_interactive
+    }
+
+    pub(crate) fn set_preview(&mut self, preview: bool) {
+        self.preview = preview;
     }
 
     /// Offline mode: never call the cloud vault for manual secrets.
@@ -632,6 +643,7 @@ impl Resolver {
             }
             if !param.either.is_empty()
                 && let Some(resolved_value) = parameters.get(name)
+                && !(self.preview && resolved_value.contains(GENERATED_ON_START))
                 && !param.either.contains(resolved_value)
             {
                 // Never echo a sensitive value back through an error message —
@@ -656,6 +668,14 @@ impl Resolver {
         generators: &HashMap<String, crate::config::Parameter>,
         parameters: &mut HashMap<String, String>,
     ) -> Result<()> {
+        if self.preview {
+            for name in generators.keys() {
+                parameters.insert(name.clone(), GENERATED_ON_START.to_string());
+                self.resolved_parameters
+                    .insert(name.clone(), GENERATED_ON_START.to_string());
+            }
+            return Ok(());
+        }
         let generate_results = super::generate::resolve_with_data(
             generators,
             &HashMap::new(),        // Non-secrets have no persisted values.
