@@ -8,14 +8,9 @@ use std::path::PathBuf;
 
 pub async fn run_link(
     target: Option<String>,
-    workdir: Option<PathBuf>,
+    work_dir: PathBuf,
     out: &dyn UserOutput,
 ) -> Result<()> {
-    let work_dir = match workdir {
-        Some(d) => d,
-        None => std::env::current_dir()?,
-    };
-
     let (org, project) = match target {
         Some(t) => match t.split_once('/') {
             Some((o, p)) if !o.is_empty() && !p.is_empty() => (o.to_string(), p.to_string()),

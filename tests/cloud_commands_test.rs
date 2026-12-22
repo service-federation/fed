@@ -195,6 +195,51 @@ fn isolate_keeps_the_vault_cache_that_the_link_asks_for() {
     assert!(cache(&tmp).contains("API_KEY=old"));
 }
 
+/// `fed start` reads the link next to fed.yaml, from a subdirectory or with
+/// `-c` as well. `fed link` and `fed secrets` have to work on that same one.
+#[test]
+fn link_and_secrets_find_the_project_from_a_subdirectory_and_with_config() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let sub = project.join("web/src");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(project.join("fed.yaml"), "services: {}\n").unwrap();
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let output = Command::new(fed_binary())
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", tmp.path())
+            .env_remove("FED_TOKEN")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+
+    run(&sub, &["link", "acme/web"]);
+    assert!(project.join(".fed/cloud.yaml").exists());
+    assert!(!sub.join(".fed").exists());
+
+    let config = project.join("fed.yaml");
+    run(
+        tmp.path(),
+        &["-c", config.to_str().unwrap(), "link", "acme/catalog"],
+    );
+    let link = std::fs::read_to_string(project.join(".fed/cloud.yaml")).unwrap();
+    assert!(link.contains("catalog"), "{link}");
+
+    // Reaching for the vault at all means the link was found.
+    let ls = Command::new(fed_binary())
+        .args(["secrets", "ls"])
+        .current_dir(&sub)
+        .env("HOME", tmp.path())
+        .env("FED_TOKEN", "fed_test")
+        .env("FED_CLOUD_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ls.stderr);
+    assert!(stderr.contains("cannot reach"), "{stderr}");
+}
+
 /// link rejects malformed targets.
 #[test]
 fn test_link_rejects_bad_target() {
