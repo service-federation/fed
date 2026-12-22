@@ -86,6 +86,19 @@ pub fn emit_config_warnings(config: &fed::Config, out: &dyn crate::output::UserO
             w.candidates.iter().copied(),
         ));
     }
+    const PARAMETER_TYPES: [&str; 3] = ["port", "secret", "string"];
+    let mut parameters: Vec<_> = config.get_effective_parameters().iter().collect();
+    parameters.sort_by_key(|(name, _)| *name);
+    for (name, param) in parameters {
+        if let Some(kind) = &param.param_type
+            && !PARAMETER_TYPES.contains(&kind.as_str())
+        {
+            let msg = format!(
+                "parameter '{name}': unknown type '{kind}', so it is treated as a string (the types are port, secret and string)"
+            );
+            out.warning(&suggest::with_did_you_mean(&msg, kind, PARAMETER_TYPES));
+        }
+    }
     for u in &config.legacy_key_usages {
         out.warning(&format!(
             "{}: '{}' is a legacy spelling — prefer '{}' (both are accepted)",
