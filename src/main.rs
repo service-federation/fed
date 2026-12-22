@@ -379,10 +379,12 @@ async fn run() -> anyhow::Result<()> {
             return commands::run_whoami(&out).await;
         }
         Commands::Link { target } => {
-            return commands::run_link(target.clone(), cli.workdir.clone(), &out).await;
+            let work_dir = vault_work_dir(cli.workdir.clone(), cli.config.as_deref())?;
+            return commands::run_link(target.clone(), work_dir, &out).await;
         }
         Commands::Secrets(secrets_cmd) => {
-            return commands::run_secrets(secrets_cmd, cli.workdir.clone(), &out).await;
+            let work_dir = vault_work_dir(cli.workdir.clone(), cli.config.as_deref())?;
+            return commands::run_secrets(secrets_cmd, work_dir, &out).await;
         }
         #[cfg(feature = "remote-beta")]
         Commands::Remote(remote_cmd) => {
@@ -1055,6 +1057,25 @@ fn resolve_work_dir(
     } else {
         Ok(std::env::current_dir()?)
     }
+}
+
+/// The directory whose `.fed/cloud.yaml` `fed start` would read, for the
+/// commands that work on the link without loading the config. Outside any
+/// project it is the current directory, so `fed link` works before there is a
+/// `fed.yaml`.
+fn vault_work_dir(
+    workdir: Option<PathBuf>,
+    config: Option<&std::path::Path>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(config) = config {
+        return resolve_work_dir(workdir, config);
+    }
+    if workdir.is_none()
+        && let Ok(found) = ConfigParser::new().find_config_file()
+    {
+        return resolve_work_dir(None, &found);
+    }
+    resolve_work_dir(workdir, std::path::Path::new("fed.yaml"))
 }
 
 fn init_tracing(
