@@ -269,6 +269,21 @@ pub fn load_link(work_dir: &Path) -> Result<Option<CloudLink>> {
         .map_err(|e| unreadable(&e))
 }
 
+/// Where vault values may persist in this checkout: what `--secret-cache`
+/// says, else what the link says, else nowhere.
+pub fn secret_cache_policy(
+    work_dir: &Path,
+    flag: Option<crate::orchestrator::SecretCacheMode>,
+) -> crate::orchestrator::SecretCacheMode {
+    // A link that cannot be read is reported where the vault is needed.
+    flag.or_else(|| {
+        let link = load_link(work_dir).ok().flatten();
+        link.map(|link| link.secret_cache)
+    })
+    .unwrap_or_default()
+    .effective()
+}
+
 /// The vault project that cached values come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultSource {

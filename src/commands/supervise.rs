@@ -7,9 +7,10 @@
 //!   (including error recovery), or for an interactive service's dependencies,
 //!   to launch a detached observer for healthchecks and restart policies.
 
+use clap::ValueEnum;
 use fed::config::Config;
 use fed::orchestrator::supervisor::{live_supervisor_pid, try_acquire};
-use fed::{Orchestrator, OutputMode, RunContext};
+use fed::{Orchestrator, OutputMode, RunContext, SecretCacheMode};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -176,6 +177,9 @@ async fn run_until_done(_orchestrator: &Orchestrator) {
 pub struct InheritedFlags {
     /// From `--offline`.
     pub offline: bool,
+    /// From `--secret-cache`. Without it the daemon would fall back to the
+    /// link's policy and could write vault values the user kept off disk.
+    pub secret_cache: Option<SecretCacheMode>,
     /// From `--profile`.
     pub profiles: Vec<String>,
     /// From `--variant`.
@@ -201,6 +205,12 @@ fn supervisor_args(
     ];
     if flags.offline {
         args.push("--offline".into());
+    }
+    if let Some(mode) = flags.secret_cache
+        && let Some(value) = mode.effective().to_possible_value()
+    {
+        args.push("--secret-cache".into());
+        args.push(value.get_name().into());
     }
     for profile in &flags.profiles {
         args.push("--profile".into());
@@ -313,6 +323,7 @@ mod tests {
     fn supervisor_inherits_profiles_and_variants_verbatim() {
         let args = args_of(&InheritedFlags {
             offline: true,
+            secret_cache: Some(SecretCacheMode::Memory),
             profiles: vec!["full".to_string()],
             variants: vec!["go,ts".to_string(), "catalog:java".to_string()],
         });
@@ -324,6 +335,8 @@ mod tests {
                 "--config",
                 "/w/fed.yaml",
                 "--offline",
+                "--secret-cache",
+                "memory",
                 "--profile",
                 "full",
                 "--variant",
