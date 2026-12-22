@@ -1,17 +1,19 @@
 use crate::cli::IsolateCommands;
 use crate::output::UserOutput;
 use fed::state::StateTracker;
-use fed::{Orchestrator, Parser as ConfigParser, RunContext};
+use fed::{Orchestrator, Parser as ConfigParser, RunContext, SecretCacheMode};
 use std::path::PathBuf;
 
 pub async fn run_isolate(
     cmd: &IsolateCommands,
     workdir: Option<PathBuf>,
     config_path: Option<PathBuf>,
-    ctx: RunContext,
+    mut ctx: RunContext,
+    secret_cache: Option<SecretCacheMode>,
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
     let work_dir = super::ports::resolve_work_dir(workdir, config_path.as_deref())?;
+    ctx.secret_cache = fed::cloud::secret_cache_policy(&work_dir, secret_cache);
 
     match cmd {
         IsolateCommands::Enable { force } => {

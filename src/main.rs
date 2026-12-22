@@ -394,6 +394,7 @@ async fn run() -> anyhow::Result<()> {
                 cli.workdir.clone(),
                 cli.config.clone(),
                 run_context.clone(),
+                cli.secret_cache,
                 &out,
             )
             .await;
@@ -515,15 +516,7 @@ async fn run() -> anyhow::Result<()> {
 
     let work_dir = resolve_work_dir(cli.workdir.clone(), &config_path)?;
 
-    run_context.secret_cache = cli
-        .secret_cache
-        // A link that cannot be read is reported where the vault is needed.
-        .or_else(|| {
-            let link = fed::cloud::load_link(&work_dir).ok().flatten();
-            link.map(|link| link.secret_cache)
-        })
-        .unwrap_or_default()
-        .effective();
+    run_context.secret_cache = fed::cloud::secret_cache_policy(&work_dir, cli.secret_cache);
 
     // The supervisor must recover each running service's actual variant/profile,
     // rather than resolving everything from the latest caller's preferences.
@@ -762,6 +755,7 @@ async fn run() -> anyhow::Result<()> {
     let resume_config_path = config_path.clone();
     let resume_flags = commands::InheritedFlags {
         offline: cli.offline,
+        secret_cache: cli.secret_cache,
         profiles: cli.profile.clone(),
         variants: cli.variant.clone(),
     };
@@ -819,6 +813,7 @@ async fn run() -> anyhow::Result<()> {
                         config_path: &config_path,
                         flags: commands::InheritedFlags {
                             offline: cli.offline,
+                            secret_cache: cli.secret_cache,
                             profiles: cli.profile.clone(),
                             variants: cli.variant.clone(),
                         },
