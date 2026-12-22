@@ -1,3 +1,4 @@
+use crate::cloud::VaultSource;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -151,7 +152,9 @@ pub fn analyze_secrets(
     // twice would let a concurrent atomic cache replacement between the reads
     // pair an old value with a new stamp (making a rotated value look fresh).
     let declared: HashSet<&str> = secret_params.iter().map(|(n, _)| n.as_str()).collect();
-    let (mut cache_values, mut cache_stamps) = load_cache_values_and_stamps(cache_file);
+    let source = crate::cloud::vault_source(work_dir);
+    let (mut cache_values, mut cache_stamps) =
+        load_cache_values_and_stamps(cache_file, source.as_ref());
     cache_values.retain(|k, _| declared.contains(k.as_str()));
     cache_stamps.retain(|k, _| declared.contains(k.as_str()));
 
@@ -350,7 +353,11 @@ pub fn write_env_file(path: &Path, generated_values: &[(String, String)]) -> Res
 /// same directory and renamed over the destination, so concurrent readers
 /// (dry-runs, direct resolver calls) see either the old or the new cache,
 /// never a truncated one.
-pub fn write_cache_file(path: &Path, entries: &HashMap<String, CacheEntry>) -> Result<()> {
+pub fn write_cache_file(
+    path: &Path,
+    source: Option<&VaultSource>,
+    entries: &HashMap<String, CacheEntry>,
+) -> Result<()> {
     if entries.is_empty() {
         if path.exists() {
             std::fs::remove_file(path).map_err(|e| {
@@ -361,6 +368,14 @@ pub fn write_cache_file(path: &Path, entries: &HashMap<String, CacheEntry>) -> R
     }
 
     let mut out = String::from("# Vault secrets cache — managed by fed, do not commit\n");
+    if let Some(source) = source {
+        out.push_str(&format!(
+            "# source {} {} {}\n",
+            source.org,
+            source.project,
+            source.url.as_deref().unwrap_or_default()
+        ));
+    }
     let mut keys: Vec<&String> = entries.keys().collect();
     keys.sort();
     for key in keys {
@@ -385,7 +400,7 @@ pub fn write_cache_file(path: &Path, entries: &HashMap<String, CacheEntry>) -> R
 /// vault instead of reusing the old value within `FED_VAULT_TTL`. Returns
 /// whether an entry was removed. A missing cache file is left missing.
 pub fn forget_cached_secret(path: &Path, name: &str) -> Result<bool> {
-    let (values, stamps) = load_cache_values_and_stamps(path);
+    let (values, stamps) = load_cache_values_and_stamps(path, None);
     if !values.contains_key(name) {
         return Ok(false);
     }
@@ -397,7 +412,10 @@ pub fn forget_cached_secret(path: &Path, name: &str) -> Result<bool> {
             (key, CacheEntry { value, fetched_at })
         })
         .collect();
-    write_cache_file(path, &entries)?;
+    let source = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_cache_source(&content));
+    write_cache_file(path, source.as_ref(), &entries)?;
     Ok(true)
 }
 
@@ -417,6 +435,9 @@ pub fn load_cache_stamps(path: &Path) -> HashMap<String, u64> {
 /// Load both the cached values and their fetched-at stamps from a **single**
 /// read of the cache file.
 ///
+/// A cache filled from another vault project than `current` counts as empty.
+/// One written before fed 8.5 does not say where it came from and is used.
+///
 /// Reading values and stamps in two separate `read_to_string` calls opens a
 /// race: the cache is replaced atomically (temp file + rename), so a rotation
 /// landing between the two reads would pair an *old* value with the *new*
@@ -425,15 +446,21 @@ pub fn load_cache_stamps(path: &Path) -> HashMap<String, u64> {
 /// on-disk snapshot.
 pub fn load_cache_values_and_stamps(
     path: &Path,
+    current: Option<&VaultSource>,
 ) -> (HashMap<String, String>, HashMap<String, u64>) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return (HashMap::new(), HashMap::new());
     };
+    if let (Some(cached), Some(current)) = (parse_cache_source(&content), current) {
+        let other_server = matches!((&cached.url, &current.url), (Some(a), Some(b)) if a != b);
+        if other_server || cached.org != current.org || cached.project != current.project {
+            return (HashMap::new(), HashMap::new());
+        }
+    }
     let upgraded: Vec<String> = content.split('\n').map(upgrade_cache_line).collect();
-    let values: HashMap<String, String> =
-        dotenvy::from_read_iter(upgraded.join("\n").as_bytes())
-            .filter_map(|r| r.ok())
-            .collect();
+    let values: HashMap<String, String> = dotenvy::from_read_iter(upgraded.join("\n").as_bytes())
+        .filter_map(|r| r.ok())
+        .collect();
     let stamps = parse_cache_stamps(&content);
     (values, stamps)
 }
@@ -464,6 +491,19 @@ fn upgrade_cache_line(line: &str) -> String {
         }
     }
     out
+}
+
+/// Parse the `# source <org> <project> <url>` comment line, if there is one.
+fn parse_cache_source(content: &str) -> Option<VaultSource> {
+    let mut parts = content
+        .lines()
+        .find_map(|line| line.strip_prefix("# source "))?
+        .split_whitespace();
+    Some(VaultSource {
+        org: parts.next()?.to_string(),
+        project: parts.next()?.to_string(),
+        url: parts.next().map(str::to_string),
+    })
 }
 
 /// Parse `# fetched-at <NAME> <unix-seconds>` comment lines from an already-read
@@ -831,7 +871,7 @@ mod tests {
             [("KEEP".to_string(), entry("new", Some(1_721_000_000)))]
                 .into_iter()
                 .collect();
-        write_cache_file(&path, &entries).unwrap();
+        write_cache_file(&path, None, &entries).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("KEEP=new"));
         assert!(!content.contains("OLD="), "unlisted entries are pruned");
@@ -842,7 +882,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        write_cache_file(&path, &HashMap::new()).unwrap();
+        write_cache_file(&path, None, &HashMap::new()).unwrap();
         assert!(!path.exists(), "empty cache removes the file");
     }
 
@@ -857,7 +897,7 @@ mod tests {
         .unwrap();
 
         assert!(forget_cached_secret(&path, "API_KEY").unwrap());
-        let (values, stamps) = load_cache_values_and_stamps(&path);
+        let (values, stamps) = load_cache_values_and_stamps(&path, None);
         assert!(!values.contains_key("API_KEY"));
         assert_eq!(values.get("OTHER").map(String::as_str), Some("kept"));
         assert_eq!(stamps.get("OTHER"), Some(&1_721_000_001));
@@ -870,6 +910,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_from_another_vault_project_counts_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.cache.env");
+        let source = |url: Option<&str>, project: &str| VaultSource {
+            url: url.map(str::to_string),
+            org: "acme".to_string(),
+            project: project.to_string(),
+        };
+        let web = source(Some("https://vault.example"), "web");
+        let entries: HashMap<String, CacheEntry> = [
+            ("A".to_string(), entry("va", Some(1_700_000_000))),
+            ("B".to_string(), entry("vb", None)),
+        ]
+        .into_iter()
+        .collect();
+        write_cache_file(&path, Some(&web), &entries).unwrap();
+
+        let read = |current: &VaultSource| load_cache_values_and_stamps(&path, Some(current)).0;
+        assert_eq!(read(&web).len(), 2);
+        assert_eq!(read(&source(None, "web")).len(), 2, "signed out");
+        assert!(read(&source(Some("https://vault.example"), "catalog")).is_empty());
+        assert!(read(&source(Some("https://other.example"), "web")).is_empty());
+
+        // Dropping one name keeps the record of where the rest came from.
+        assert!(forget_cached_secret(&path, "A").unwrap());
+        assert_eq!(read(&web).len(), 1);
+        assert!(read(&source(None, "catalog")).is_empty());
+
+        // A cache from before fed 8.5 says nothing about where it is from.
+        std::fs::write(&path, "A=va\n").unwrap();
+        assert_eq!(read(&web).len(), 1);
+    }
+
+    #[test]
     fn cache_stamps_round_trip_and_values_stay_dotenv_readable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.cache.env");
@@ -879,7 +953,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        write_cache_file(&path, &entries).unwrap();
+        write_cache_file(&path, None, &entries).unwrap();
 
         // Values still parse as a plain .env (offline resolution reads these).
         let loaded = load_existing_env(&path);
@@ -904,9 +978,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        write_cache_file(&path, &entries).unwrap();
+        write_cache_file(&path, None, &entries).unwrap();
 
-        let (values, stamps) = load_cache_values_and_stamps(&path);
+        let (values, stamps) = load_cache_values_and_stamps(&path, None);
         assert_eq!(values.get("A").map(String::as_str), Some("va"));
         assert_eq!(values.get("B").map(String::as_str), Some("vb"));
         assert_eq!(stamps.get("A"), Some(&1_700_000_000));
@@ -915,7 +989,7 @@ mod tests {
             "an unstamped entry yields a value but no stamp"
         );
         // A missing file yields two empty maps, never a panic.
-        let (v, s) = load_cache_values_and_stamps(&dir.path().join("nope"));
+        let (v, s) = load_cache_values_and_stamps(&dir.path().join("nope"), None);
         assert!(v.is_empty() && s.is_empty());
     }
 
@@ -942,7 +1016,7 @@ mod tests {
         let path = dir.path().join("secrets.cache.env");
         let entries: HashMap<String, CacheEntry> =
             [("K".to_string(), entry("v", None))].into_iter().collect();
-        write_cache_file(&path, &entries).unwrap();
+        write_cache_file(&path, None, &entries).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("K=v"));
         assert!(
@@ -1080,8 +1154,8 @@ mod env_encoding_tests {
                 (k.clone(), entry)
             })
             .collect();
-        write_cache_file(&cache, &entries).unwrap();
-        let (cached, _) = load_cache_values_and_stamps(&cache);
+        write_cache_file(&cache, None, &entries).unwrap();
+        let (cached, _) = load_cache_values_and_stamps(&cache, None);
 
         for (k, v) in &pairs {
             assert_eq!(loaded.get(k), Some(v), "generated file, {v:?}");
@@ -1103,7 +1177,7 @@ mod env_encoding_tests {
         )
         .unwrap();
 
-        let (values, stamps) = load_cache_values_and_stamps(&cache);
+        let (values, stamps) = load_cache_values_and_stamps(&cache, None);
 
         let expected = [
             ("A", "pa$word"),
