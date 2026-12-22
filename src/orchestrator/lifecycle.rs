@@ -43,6 +43,19 @@ pub struct ServiceLifecycleCommands<'a> {
     isolation_id: Option<String>,
 }
 
+/// The PID of a hook that has not exited. Dropping it kills the hook and what
+/// it started, so that nothing keeps installing after fed has given up.
+struct UnfinishedHook(Option<u32>);
+
+impl Drop for UnfinishedHook {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            super::scripts::kill_process_tree(pid);
+        }
+    }
+}
+
 impl<'a> ServiceLifecycleCommands<'a> {
     /// Create a new lifecycle commands handler.
     ///
@@ -103,6 +116,7 @@ impl<'a> ServiceLifecycleCommands<'a> {
         }
 
         let mut child = tokio::process::Command::new("sh")
+            .kill_on_drop(true)
             .arg("-ec")
             .arg(cmd)
             .current_dir(cwd)
@@ -154,12 +168,15 @@ impl<'a> ServiceLifecycleCommands<'a> {
             }));
         }
 
+        // A startup timeout or a cancelled start drops this future.
+        let mut unfinished = UnfinishedHook(child.id());
         let status = child.wait().await.map_err(|e| {
             Error::Process(format!(
                 "Failed to wait for {} command for '{}': {}",
                 kind, service_name, e
             ))
         })?;
+        unfinished.0 = None;
 
         // Drain remaining output before reporting
         for reader in readers {
