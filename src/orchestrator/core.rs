@@ -108,6 +108,10 @@ pub struct Orchestrator {
     /// Cancellation token for in-progress operations.
     /// Call `cancel_operations()` to cancel all ongoing start/stop operations.
     pub(super) cancellation_token: CancellationToken,
+    /// Set by Ctrl+C during `fed start`. Unlike `cancellation_token` it drops
+    /// nothing mid-way: waits give up and nothing further is started, so what
+    /// was spawned is still known and can be stopped gracefully.
+    pub(super) startup_interrupted: CancellationToken,
     /// Timeout for service startup operations
     pub startup_timeout: Duration,
     /// Timeout for service stop operations
@@ -195,6 +199,7 @@ impl Orchestrator {
             startup_complete: Arc::new(AtomicBool::new(false)),
             port_listeners_released: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
+            startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             cleanup_started: AtomicBool::new(false),
@@ -234,6 +239,7 @@ impl Orchestrator {
             startup_complete: Arc::new(AtomicBool::new(false)),
             port_listeners_released: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
+            startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             cleanup_started: AtomicBool::new(false),
@@ -275,6 +281,7 @@ impl Orchestrator {
             startup_complete: Arc::new(AtomicBool::new(false)),
             port_listeners_released: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
+            startup_interrupted: CancellationToken::new(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             cleanup_started: AtomicBool::new(false),
@@ -334,6 +341,11 @@ impl Orchestrator {
     /// or stopped state. Call `stop_all()` after cancellation to ensure cleanup.
     pub fn cancel_operations(&self) {
         self.cancellation_token.cancel();
+    }
+
+    /// Cancel this token to give up a startup that is under way.
+    pub fn startup_interrupt(&self) -> CancellationToken {
+        self.startup_interrupted.clone()
     }
 
     /// Check if operations have been cancelled.
@@ -1454,6 +1466,10 @@ impl Orchestrator {
             }
         };
 
+        if self.startup_interrupted.is_cancelled() {
+            return Err(Error::Cancelled(name.to_string()));
+        }
+
         // Oneshot (hook-only) services take a dedicated run-to-completion path:
         // execute once, gate dependents on completion, re-run every startup.
         if self
@@ -1601,7 +1617,7 @@ impl Orchestrator {
             .instrument(tracing::info_span!("migrate_if_needed"))
             .await?;
 
-        if self.cancellation_token.is_cancelled() {
+        if self.cancellation_token.is_cancelled() || self.startup_interrupted.is_cancelled() {
             return Err(Error::Cancelled(name.to_string()));
         }
 
@@ -1763,7 +1779,7 @@ impl Orchestrator {
         let poll_interval = Duration::from_millis(250);
 
         loop {
-            if self.cancellation_token.is_cancelled() {
+            if self.cancellation_token.is_cancelled() || self.startup_interrupted.is_cancelled() {
                 return Err(Error::Cancelled(name.to_string()));
             }
 
