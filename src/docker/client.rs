@@ -776,7 +776,11 @@ impl DockerClient {
         let status = command
             .envs(&options.env)
             .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
+            .stdout(if crate::progress::stdout_is_data_only() {
+                std::process::Stdio::from(std::io::stderr())
+            } else {
+                std::process::Stdio::inherit()
+            })
             .stderr(std::process::Stdio::inherit())
             .status()
             .await

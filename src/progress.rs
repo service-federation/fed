@@ -31,9 +31,29 @@ struct Pending {
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static SILENT: AtomicBool = AtomicBool::new(false);
+static DATA_ONLY: AtomicBool = AtomicBool::new(false);
 
 fn stdout_is_tty() -> bool {
-    std::io::stdout().is_terminal()
+    !stdout_is_data_only() && std::io::stdout().is_terminal()
+}
+
+/// Keep stdout for machine-readable output, as `--json` promises. Everything
+/// else that would be printed there goes to stderr from here on.
+pub fn keep_stdout_for_data() {
+    DATA_ONLY.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`keep_stdout_for_data`] was called. A child process that would
+/// inherit stdout must be given stderr instead.
+pub fn stdout_is_data_only() -> bool {
+    DATA_ONLY.load(Ordering::SeqCst)
+}
+
+/// Print the machine-readable output itself to stdout.
+pub fn print_data(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", text);
+    let _ = out.flush();
 }
 
 /// Suppress all coordinated output (used by the TUI, which owns the screen).
@@ -134,6 +154,9 @@ pub fn clear_line() {
 pub fn println_above(text: &str) {
     if is_silent() {
         return;
+    }
+    if stdout_is_data_only() {
+        return eprintln_above(text);
     }
     let p = PENDING.lock().unwrap();
     let mut out = std::io::stdout().lock();
