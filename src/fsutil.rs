@@ -14,6 +14,18 @@ use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// What to say when a service's or script's working directory is missing.
+/// Spawning in one fails as "No such file or directory", which reads as if the
+/// command were missing.
+pub(crate) fn missing_working_dir(dir: &Path) -> Option<String> {
+    (!dir.is_dir()).then(|| {
+        format!(
+            "the working directory '{}' does not exist. Create it, or change `cwd`",
+            dir.display()
+        )
+    })
+}
+
 /// Process-local counter mixed into temp file names so two writers in the same
 /// process (same PID) never pick the same name.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

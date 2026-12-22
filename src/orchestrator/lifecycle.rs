@@ -96,6 +96,12 @@ impl<'a> ServiceLifecycleCommands<'a> {
 
         const TAIL_LINES: usize = 15;
 
+        if let Some(problem) = crate::fsutil::missing_working_dir(&cwd) {
+            return Err(Error::Filesystem(format!(
+                "could not run the {kind} command for '{service_name}': {problem}"
+            )));
+        }
+
         let mut child = tokio::process::Command::new("sh")
             .arg("-ec")
             .arg(cmd)
