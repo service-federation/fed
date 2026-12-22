@@ -132,6 +132,11 @@ impl<'a> ScriptRunner<'a> {
             cmd
         };
 
+        if let Some(problem) = crate::fsutil::missing_working_dir(&work_dir) {
+            return Err(Error::Filesystem(format!(
+                "could not run the script: {problem}"
+            )));
+        }
         command.current_dir(&work_dir);
         command.envs(&resolved_env);
         // On timeout the future (and its Child) is dropped — without this the
@@ -1033,6 +1038,11 @@ pub(super) async fn execute_script_command(
         cmd
     };
 
+    if let Some(problem) = crate::fsutil::missing_working_dir(&script_work_dir) {
+        return Err(Error::Filesystem(format!(
+            "could not run the script: {problem}"
+        )));
+    }
     command.current_dir(&script_work_dir);
     command.envs(&script.environment);
 
