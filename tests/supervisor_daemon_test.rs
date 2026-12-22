@@ -197,7 +197,7 @@ services:
 const TWO_STEADY_ALWAYS_CONFIG: &str = r#"
 services:
   steady:
-    process: sleep 301
+    process: sleep 371
     restart: always
   keepalive:
     process: sleep 302
@@ -351,17 +351,17 @@ fn test_supervisor_never_resurrects_desired_state_stopped_service() {
         "supervisor should still be alive and well after the wait"
     );
 
-    // 'steady' runs `sleep 301` specifically (distinct from 'keepalive's
+    // 'steady' runs `sleep 371` specifically (distinct from 'keepalive's
     // `sleep 302`) so this check can't accidentally pass because the
     // *other*, still-running service happens to match the same pattern.
     let no_stray_process = Command::new("pgrep")
-        .args(["-f", "sleep 301"])
+        .args(["-f", "sleep 371"])
         .output()
         .map(|o| !o.status.success()) // pgrep exits 1 when nothing matches
         .unwrap_or(true);
     assert!(
         no_stray_process,
-        "a 'sleep 301' process is still running — the supervisor resurrected \
+        "a 'sleep 371' process is still running — the supervisor resurrected \
          a service the user explicitly stopped"
     );
 
@@ -650,7 +650,7 @@ fn test_live_supervisor_never_triggers_lock_contention_warning() {
 /// bring the whole daemon down, with no resurrection afterward.
 /// Soak-private fixture: `sleep 307` is used by no other test in the
 /// workspace, so the trailing pgrep can't see a parallel sibling's
-/// process (the earlier `sleep 300`/`sleep 301` collision taught this).
+/// process (the earlier `sleep 300`/`sleep 371` collision taught this).
 const SOAK_CONFIG: &str = r#"
 services:
   steady:
