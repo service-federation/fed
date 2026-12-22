@@ -138,3 +138,64 @@ services:
         Some("echo 1.2.3 1.2.3")
     );
 }
+
+#[test]
+fn validate_reports_unknown_placeholders_and_circular_defaults() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let validate = |yaml: &str| {
+        std::fs::write(temp_dir.path().join("fed.yaml"), yaml).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fed"))
+            .arg("validate")
+            .current_dir(temp_dir.path())
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    for (yaml, expected) in [
+        ("services:\n  web: { process: 'echo {{NOPE}}' }\n", "NOPE"),
+        (
+            "services:\n  web: { process: sleep 1, environment: { A: '{{NOPE}}' } }\n",
+            "NOPE",
+        ),
+        (
+            "services:\n  web: { process: sleep 1 }\nscripts:\n  check: { script: 'echo {{NOPE}}' }\n",
+            "NOPE",
+        ),
+        (
+            "parameters:\n  A: { default: '{{NOPE}}' }\nservices:\n  web: { process: sleep 1 }\n",
+            "'NOPE'",
+        ),
+        (
+            "parameters:\n  A: { default: '{{B}}' }\n  B: { default: '{{A}}' }\nservices:\n  web: { process: sleep 1 }\n",
+            "A -> B -> A",
+        ),
+    ] {
+        let (valid, stderr) = validate(yaml);
+        assert!(!valid, "accepted: {yaml}");
+        assert!(stderr.contains(expected), "{yaml}: {stderr}");
+    }
+
+    // Names that are declared, built in or supplied by an env_file are fine,
+    // and so is a Go template in a field fed leaves alone when it names nothing.
+    std::fs::write(temp_dir.path().join(".env"), "A=from-env\n").unwrap();
+    let (valid, stderr) = validate(
+        r#"
+env_file: [.env]
+parameters:
+  A: { default: "{{NOPE}}" }
+  B: { default: "{{A}}-{{FED_PROJECT_ID}}" }
+  C: { type: secret, source: manual }
+services:
+  web:
+    image: alpine
+    command: "--format {{.Name}}"
+    environment: { B: "{{B}}", C: "{{C}}" }
+"#,
+    );
+    assert!(valid, "{stderr}");
+    assert!(!temp_dir.path().join(".fed").exists());
+}
