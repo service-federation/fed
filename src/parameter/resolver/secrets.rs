@@ -342,7 +342,9 @@ impl Resolver {
         // .fed/ holds the vault cache and (by default) generated secrets.
         // Ensure it exists — with its self-ignoring .gitignore — before any
         // git-status checks so the default paths analyze as ignored.
-        crate::fed_dir::ensure_fed_dir(&work_dir)?;
+        if !self.preview {
+            crate::fed_dir::ensure_fed_dir(&work_dir)?;
+        }
 
         // Generated secrets always live at .fed/secrets.generated.env.
         let secrets_file_path = crate::fed_dir::default_generated_secrets_path(&work_dir);
@@ -376,6 +378,10 @@ impl Resolver {
             tracing::debug!(
                 "team-vault cache is memory-only; fetched values will not be persisted"
             );
+            false
+        } else if self.preview && !cache_path.exists() {
+            // Nothing to read, and without .fed/.gitignore the check below
+            // would report a problem a start does not have.
             false
         } else {
             let (in_repo, ignored) = crate::parameter::secret::path_git_status(&cache_path);
@@ -578,6 +584,7 @@ impl Resolver {
                 );
             }
             if file_cache_usable
+                && !self.preview
                 && let Err(e) = crate::parameter::secret::write_cache_file(
                     &cache_path,
                     cache_source.as_ref(),
@@ -676,6 +683,16 @@ impl Resolver {
         // env loading or shadow the vault.
         if secrets_file_path.exists() && !config.env_file.contains(&generated_env_key) {
             config.env_file.insert(0, generated_env_key.clone());
+        }
+
+        // A preview generates nothing and leaves the secrets file as it is.
+        if self.preview {
+            for name in &analysis.needs_generation {
+                if let Some(param) = config.get_effective_parameters_mut().get_mut(name) {
+                    param.value = Some(GENERATED_ON_START.to_string());
+                }
+            }
+            return Ok(());
         }
 
         // Run DAG-based resolution for all secrets with `generate` commands.
