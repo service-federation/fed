@@ -375,6 +375,8 @@ fn test_supervisor_never_resurrects_desired_state_stopped_service() {
         service_pid(workdir, "steady").is_none(),
         "'steady' should remain unregistered after fed stop, not reappear"
     );
+
+    let _ = run_fed(&config_path, workdir, &["stop"]);
 }
 
 /// The direct regression test for hole #5 (daemonization): a `SIGHUP`
@@ -581,6 +583,8 @@ fn test_supervisor_single_instance_under_concurrent_spawns() {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    let _ = run_fed(&config_path, workdir, &["stop"]);
 }
 
 /// Lock non-monopolization test (hole #4's locking half, from the client
