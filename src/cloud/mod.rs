@@ -242,9 +242,31 @@ pub fn link_path(work_dir: &Path) -> PathBuf {
     work_dir.join(".fed").join("cloud.yaml")
 }
 
-pub fn load_link(work_dir: &Path) -> Option<CloudLink> {
-    let raw = std::fs::read_to_string(link_path(work_dir)).ok()?;
-    serde_yaml::from_str(&raw).ok()
+/// The checkout's link, or `Ok(None)` when it has none. A file that is there
+/// but cannot be read is an error, so that a typo or a merge conflict in it
+/// does not look like a checkout that was never linked.
+pub fn load_link(work_dir: &Path) -> Result<Option<CloudLink>> {
+    let path = link_path(work_dir);
+    let unreadable = |e: &dyn std::fmt::Display| {
+        Error::Config(format!(
+            "cannot read {}: {e}. Fix the file, or delete it and run `fed link org/project` to write it again.",
+            path.display()
+        ))
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let blank = raw
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'));
+    if blank {
+        return Ok(None);
+    }
+    serde_yaml::from_str(&raw)
+        .map(Some)
+        .map_err(|e| unreadable(&e))
 }
 
 /// The vault project that cached values come from.
@@ -259,7 +281,7 @@ pub struct VaultSource {
 /// The vault project this checkout reads from now, or `None` when it isn't
 /// linked.
 pub fn vault_source(work_dir: &Path) -> Option<VaultSource> {
-    let link = load_link(work_dir)?;
+    let link = load_link(work_dir).ok().flatten()?;
     Some(VaultSource {
         url: load_credentials().map(|c| c.url.trim_end_matches('/').to_string()),
         org: link.org,
@@ -284,6 +306,26 @@ pub fn save_link(work_dir: &Path, link: &CloudLink) -> Result<PathBuf> {
 #[cfg(test)]
 mod cloud_link_tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_or_blank_link_file_means_not_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_link(dir.path()).unwrap().is_none());
+
+        std::fs::create_dir_all(dir.path().join(".fed")).unwrap();
+        std::fs::write(link_path(dir.path()), "# nothing here\n\n").unwrap();
+        assert!(load_link(dir.path()).unwrap().is_none());
+
+        for broken in [
+            "org: acme\nproject: web\nsecret_cache: File\n",
+            "<<<<<<< HEAD\norg: acme\n=======\norg: other\n>>>>>>> main\n",
+            "org: acme\n",
+        ] {
+            std::fs::write(link_path(dir.path()), broken).unwrap();
+            let err = load_link(dir.path()).unwrap_err().to_string();
+            assert!(err.contains("cloud.yaml"), "{err}");
+        }
+    }
 
     #[test]
     fn link_without_policy_defaults_to_memory_cache() {
@@ -1162,7 +1204,7 @@ impl VaultHandle {
 /// `Disconnected` join, landing in the warning path rather than aborting.
 pub fn spawn_fetch_values(work_dir: &Path, names: &[String]) -> Option<VaultHandle> {
     let creds = load_credentials()?;
-    let link = load_link(work_dir)?;
+    let link = load_link(work_dir).ok().flatten()?;
     let url = creds.url.clone();
     let names = names.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();

@@ -140,6 +140,31 @@ fn link_to_another_project_removes_the_vault_cache() {
     assert!(cache(&tmp).is_empty());
 }
 
+/// A typo or a merge conflict in the committed file must not read as "not
+/// linked", and fed link must not write over it.
+#[test]
+fn an_unreadable_link_file_is_named_and_left_alone() {
+    let tmp = linked_checkout();
+    let path = tmp.path().join(".fed/cloud.yaml");
+    let broken = "org: acme\nproject: web\nsecret_cache: File\n";
+    std::fs::write(&path, broken).unwrap();
+
+    for args in [&["secrets", "ls"][..], &["link", "acme/web"][..]] {
+        let output = Command::new(fed_binary())
+            .args(["--workdir", tmp.path().to_str().unwrap()])
+            .args(args)
+            .env("HOME", tmp.path())
+            .env("FED_TOKEN", "fed_test")
+            .env("FED_CLOUD_URL", "http://127.0.0.1:9")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains("cannot read"), "{args:?}: {stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}
+
 /// link rejects malformed targets.
 #[test]
 fn test_link_rejects_bad_target() {

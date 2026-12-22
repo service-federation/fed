@@ -517,7 +517,11 @@ async fn run() -> anyhow::Result<()> {
 
     run_context.secret_cache = cli
         .secret_cache
-        .or_else(|| fed::cloud::load_link(&work_dir).map(|link| link.secret_cache))
+        // A link that cannot be read is reported where the vault is needed.
+        .or_else(|| {
+            let link = fed::cloud::load_link(&work_dir).ok().flatten();
+            link.map(|link| link.secret_cache)
+        })
         .unwrap_or_default()
         .effective();
 

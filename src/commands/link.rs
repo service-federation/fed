@@ -27,7 +27,7 @@ pub async fn run_link(
     // Preserve the existing policy across a re-link — but normalize the removed
     // keychain mode, so re-linking is also how a checkout sheds the dead value
     // from its committed cloud.yaml.
-    let previous = cloud::load_link(&work_dir);
+    let previous = cloud::load_link(&work_dir)?;
     let same_project = previous
         .as_ref()
         .is_some_and(|link| link.org == org && link.project == project);

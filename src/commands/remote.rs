@@ -1253,15 +1253,20 @@ fn credentials() -> Result<cloud::Credentials> {
     cloud::load_credentials().context("you are not signed in. Run `fed login`.")
 }
 
+fn project_of(link: cloud::CloudLink) -> api::ProjectRef {
+    api::ProjectRef {
+        org: link.org,
+        project: link.project,
+    }
+}
+
 fn linked_project(root: &Path) -> Option<api::ProjectRef> {
-    cloud::load_link(root).map(|l| api::ProjectRef {
-        org: l.org,
-        project: l.project,
-    })
+    cloud::load_link(root).ok().flatten().map(project_of)
 }
 
 fn required_project(root: &Path) -> Result<api::ProjectRef> {
-    linked_project(root)
+    cloud::load_link(root)?
+        .map(project_of)
         .context("this checkout is not linked to a project. Run `fed link org/project`.")
 }
 
