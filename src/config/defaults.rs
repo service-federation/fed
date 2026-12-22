@@ -2,7 +2,7 @@
 //! values retain precedence. Infrastructure named in defaults.depends_on is
 //! excluded, and explicit empty dependencies opt out of inheritance.
 
-use super::Config;
+use super::{Config, ServiceType};
 use crate::error::Result;
 use crate::package::ServiceMerger;
 use std::collections::BTreeSet;
@@ -27,7 +27,9 @@ pub fn apply(config: &mut Config) -> Result<()> {
     };
     let excluded = excluded_services(config);
     for (name, service) in &mut config.services {
-        if excluded.contains(name) {
+        // A `dependency:` service gets its definition from the library, and
+        // what is set here would override it.
+        if excluded.contains(name) || service.service_type() == ServiceType::External {
             continue;
         }
         // Applying defaults does not satisfy an unresolved extends reference.
