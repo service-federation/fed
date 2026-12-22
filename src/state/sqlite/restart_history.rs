@@ -183,7 +183,7 @@ impl SqliteStateTracker {
             // Cleanup old entries (keep last 24 hours to avoid unbounded growth)
             tx.execute(
                 "DELETE FROM restart_history WHERE service_id = ?1
-                 AND restarted_at < datetime('now', '-1 day')",
+                 AND datetime(restarted_at) < datetime('now', '-1 day')",
                 rusqlite::params![&service_id],
             )?;
 
@@ -218,7 +218,7 @@ impl SqliteStateTracker {
                 let count: u32 = conn.query_row(
                     "SELECT COUNT(*) FROM restart_history
                      WHERE service_id = ?1
-                     AND restarted_at > datetime('now', ?2)",
+                     AND datetime(restarted_at) > datetime('now', ?2)",
                     rusqlite::params![&service_id, format!("-{} seconds", window_secs)],
                     |row| row.get(0),
                 )?;
@@ -457,6 +457,31 @@ mod tests {
             should_trip,
             "Should trip with 7 restarts when threshold is 5"
         );
+    }
+
+    /// The times are stored in another format than the one SQLite's
+    /// `datetime()` gives, so they must not be compared as text.
+    #[tokio::test]
+    async fn the_circuit_breaker_ignores_restarts_before_its_window() {
+        let (mut tracker, _temp_dir) = create_test_tracker().await;
+        register_test_service(&mut tracker, "web").await;
+        for age_secs in [61, 120, 600] {
+            let at = (chrono::Utc::now() - chrono::Duration::seconds(age_secs)).to_rfc3339();
+            tracker
+                .with_transaction(move |tx| {
+                    tx.execute(
+                        "INSERT INTO restart_history (service_id, restarted_at) VALUES ('web', ?1)",
+                        rusqlite::params![&at],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        tracker.record_restart("web").await.unwrap();
+
+        assert!(tracker.check_circuit_breaker("web", 1, 60).await.unwrap());
+        assert!(!tracker.check_circuit_breaker("web", 2, 60).await.unwrap());
     }
 
     #[tokio::test]
