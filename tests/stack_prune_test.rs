@@ -577,3 +577,32 @@ async fn the_stack_of_a_deleted_isolated_checkout_goes_with_its_network() {
     assert_eq!(outcome.networks_removed, 1);
     assert!(!network_exists(&stack), "{stack}_default");
 }
+
+#[tokio::test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker
+async fn the_replicas_of_an_isolated_checkout_belong_to_its_stack() {
+    use fed::stack_cleanup::Inventory;
+
+    let project = ComposeProject::new(47_640);
+    fs::write(
+        project.dir.path().join("compose.yaml"),
+        "services:\n  web:\n    image: redis:7-alpine\n    deploy: { replicas: 2 }\n",
+    )
+    .unwrap();
+    project.fed(&["isolate", "enable"]);
+    project.fed(&["start"]);
+    let scopes: Vec<String> = StackRegistry::at(project.registry.path().to_path_buf())
+        .entries()
+        .into_iter()
+        .map(|entry| entry.scope)
+        .filter(|scope| scope.starts_with("iso-"))
+        .collect();
+
+    let docker_client = fed::docker::DockerClient::new();
+    let inventory = Inventory::load(&docker_client).await.unwrap();
+    project.fed(&["stop"]);
+    project.fed(&["clean"]);
+
+    let group = &inventory.groups[&scopes[0]];
+    assert_eq!(group.containers.len(), 2, "{group:?}");
+}

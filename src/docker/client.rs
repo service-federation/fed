@@ -23,6 +23,9 @@ use std::time::Duration;
 /// registry, not Docker, says whether its owner is gone): a `fed-`-named volume WITHOUT this label was not
 /// created by this fed (an older fed, or a user's own), so it is never auto-deleted.
 pub const FED_MANAGED_LABEL: &str = "com.service-federation.managed=true";
+/// Names the stack of a container whose own name cannot: Compose names the
+/// containers of a replicated service after the project.
+pub const FED_SCOPE_LABEL: &str = "com.service-federation.scope";
 const FED_MANAGED_LABEL_FILTER: &str = "label=com.service-federation.managed=true";
 
 /// A container fed created, as `docker ps -a` reports it.
@@ -35,6 +38,8 @@ pub struct FedContainer {
     pub created: Option<chrono::DateTime<chrono::Utc>>,
     /// The Compose project it belongs to, when Compose made it.
     pub compose_project: Option<String>,
+    /// From [`FED_SCOPE_LABEL`], for the containers that have it.
+    pub scope: Option<String>,
 }
 
 impl FedContainer {
@@ -85,12 +90,14 @@ fn parse_container_line(line: &str) -> Option<FedContainer> {
         return None;
     }
     let compose_project = parts.next().map(str::trim).filter(|p| !p.is_empty());
+    let scope = parts.next().map(str::trim).filter(|s| !s.is_empty());
     Some(FedContainer {
         id: id.to_string(),
         name: name.to_string(),
         state: state.to_string(),
         created: parse_created(created),
         compose_project: compose_project.map(str::to_string),
+        scope: scope.map(str::to_string),
     })
 }
 
@@ -918,6 +925,10 @@ impl DockerClient {
     /// [`FED_MANAGED_LABEL`]. A container without it was not made by a fed
     /// that stamps ownership, and is not listed.
     pub async fn list_fed_containers(&self) -> Result<Vec<FedContainer>, DockerError> {
+        let format = format!(
+            "{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.State}}}}\t{{{{.CreatedAt}}}}\t\
+             {{{{.Label \"com.docker.compose.project\"}}}}\t{{{{.Label \"{FED_SCOPE_LABEL}\"}}}}"
+        );
         let output = self
             .run_success(
                 &[
@@ -927,8 +938,7 @@ impl DockerClient {
                     "--filter",
                     FED_MANAGED_LABEL_FILTER,
                     "--format",
-                    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}\t\
-                     {{.Label \"com.docker.compose.project\"}}",
+                    &format,
                 ],
                 Duration::from_secs(30),
             )
