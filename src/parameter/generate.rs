@@ -11,7 +11,9 @@
 
 use crate::config::Parameter;
 use crate::error::{Error, Result};
+use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::LazyLock;
 
 /// Result of resolving a single parameter's generate command.
 #[derive(Debug)]
@@ -148,8 +150,9 @@ fn run_command(
 /// the values to set for them. A value then reaches the command as it is,
 /// quotes and `$` included, and the shell never runs any of it.
 ///
-/// A value that means nothing to the shell is still pasted, so that it also
-/// arrives where the shell expands no variables, such as below `<<'EOF'`.
+/// It is pasted where that is safe and a variable could change what the command
+/// does: a value that means nothing to the shell, and the text below a quoted
+/// heredoc (`<<'EOF'`), where the shell expands nothing.
 fn use_variables(
     command: &str,
     resolved: &HashMap<String, String>,
@@ -168,9 +171,14 @@ fn use_variables(
         ) else {
             continue;
         };
+        let (shell, heredoc) = split_heredocs(&command[..placeholder.start()]);
+        if heredoc == Some(Heredoc::Literal) {
+            continue;
+        }
         let variable = format!("FED_REF_{}", variables.len());
         template.push_str(&command[copied..placeholder.start()]);
-        template.push_str(&match open_quote(&command[..placeholder.start()]) {
+        template.push_str(&match open_quote(&shell) {
+            _ if heredoc.is_some() => format!("${{{variable}}}"),
             None => format!("\"${{{variable}}}\""),
             Some('"') => format!("${{{variable}}}"),
             Some(_) => format!("'\"${{{variable}}}\"'"),
@@ -189,6 +197,44 @@ fn is_plain_text(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Heredoc {
+    /// `<<EOF`: the shell expands variables in the text.
+    Expanded,
+    /// `<<'EOF'`: the shell leaves the text alone.
+    Literal,
+}
+
+/// A piece of shell text without the text of its heredocs, and the kind of
+/// heredoc that is open at its end, if any.
+fn split_heredocs(command: &str) -> (String, Option<Heredoc>) {
+    static START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"<<-?[ \t]*(['"\\]?)([A-Za-z_]\w*)"#).expect("valid regex"));
+    let mut shell = String::new();
+    let mut open: Option<(String, Heredoc)> = None;
+    for line in command.split_inclusive('\n') {
+        match &open {
+            Some((end, _)) if line.ends_with('\n') && line.trim() == end => open = None,
+            Some(_) => {}
+            None => {
+                shell.push_str(line);
+                // The text starts on the line after this one.
+                if line.ends_with('\n') {
+                    open = START.captures(line).map(|start| {
+                        let kind = if start[1].is_empty() {
+                            Heredoc::Expanded
+                        } else {
+                            Heredoc::Literal
+                        };
+                        (start[2].to_string(), kind)
+                    });
+                }
+            }
+        }
+    }
+    (shell, open.map(|(_, kind)| kind))
 }
 
 /// The quote that is open at the end of a piece of shell text, if any. `$( )`
@@ -333,6 +379,18 @@ mod tests {
         let value = run_command("cat <<'EOF'\nkey={{KEY}}\nEOF\n", &resolved, &as_data).unwrap();
 
         assert_eq!(value, "key=abc123");
+    }
+
+    #[test]
+    fn any_value_arrives_unchanged_inside_and_after_a_heredoc() {
+        let secret = "p&ss $HOME'\"`x`";
+        let resolved = HashMap::from([("KEY".to_string(), secret.to_string())]);
+        let as_data = HashSet::from(["KEY".to_string()]);
+        for start in ["<<EOF", "<<'EOF'", "<< \"EOF\"", "<<\\EOF", "<<-EOF"] {
+            let command = format!("cat {start}\nit's {{{{KEY}}}}!\nEOF\nprintf '%s' {{{{KEY}}}}");
+            let value = run_command(&command, &resolved, &as_data).unwrap();
+            assert_eq!(value, format!("it's {secret}!\n{secret}"), "{start}");
+        }
     }
 
     // ── Topological Sort ────────────────────────────────────
