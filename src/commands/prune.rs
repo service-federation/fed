@@ -156,10 +156,16 @@ pub async fn run_prune(opts: PruneOptions, out: &dyn UserOutput) -> anyhow::Resu
     for failure in &outcome.failures {
         out.warning(&format!("  could not remove {failure}"));
     }
-    let summary = format!(
+    let mut summary = format!(
         "Removed {} container(s) and {} volume(s) from {} stack(s).",
         outcome.containers_removed, outcome.volumes_removed, outcome.scopes_cleared
     );
+    if outcome.networks_removed > 0 {
+        summary.push_str(&format!(
+            " Also removed {} network(s).",
+            outcome.networks_removed
+        ));
+    }
     if outcome.failures.is_empty() {
         out.success(&summary);
         Ok(())
@@ -275,6 +281,9 @@ fn describe(d: &Decision, now: DateTime<Utc>) -> String {
         },
         d.group.volumes.len()
     );
+    if !d.group.networks.is_empty() {
+        resources.push_str(&format!(", {} network(s)", d.group.networks.len()));
+    }
     if let Some(newest) = d.group.newest() {
         resources.push_str(&format!(", newest {}", ago(now, newest)));
     }

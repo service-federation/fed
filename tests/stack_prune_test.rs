@@ -442,3 +442,138 @@ fn prune_removes_only_what_it_can_prove_abandoned() {
     docker(&["rm", "-f", "-v", &live.0]);
     docker(&["volume", "rm", "-f", &live.1]);
 }
+
+/// A checkout that imports a Compose file, whose containers and networks are
+/// removed when the test ends, also on failure.
+struct ComposeProject {
+    dir: tempfile::TempDir,
+    registry: tempfile::TempDir,
+}
+
+impl ComposeProject {
+    fn new(marker: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("compose.yaml"),
+            "services:\n  web:\n    image: redis:7-alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("fed.yaml"),
+            format!(
+                "compose: [./compose.yaml]\nentrypoint: web\nscripts:\n  slow:\n    \
+                 isolated: true\n    depends_on: [web]\n    script: sleep {marker}\n"
+            ),
+        )
+        .unwrap();
+        Self {
+            dir,
+            registry: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn fed(&self, args: &[&str]) -> String {
+        let out = fed(self.dir.path(), self.registry.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "fed {args:?}: {text}");
+        text
+    }
+
+    /// The Compose projects of this checkout's containers.
+    fn compose_projects(&self) -> Vec<String> {
+        let dir = self.dir.path().canonicalize().unwrap();
+        let filter = format!(
+            "label=com.docker.compose.project.working_dir={}",
+            dir.display()
+        );
+        let format = "{{.Label \"com.docker.compose.project\"}}";
+        let out = docker(&["ps", "-a", "--filter", &filter, "--format", format]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn network_exists(project: &str) -> bool {
+    docker(&["network", "inspect", &format!("{project}_default")])
+        .status
+        .success()
+}
+
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker
+fn the_next_command_removes_the_network_of_a_dead_script_run() {
+    let project = ComposeProject::new(47_610);
+    let mut script = fed(project.dir.path(), project.registry.path())
+        .arg("slow")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the script to run", Duration::from_secs(90), || {
+        !pids_running("^sleep 47610").is_empty()
+    });
+    let stack = project.compose_projects().remove(0);
+    assert!(network_exists(&stack));
+
+    signal(&script, nix::sys::signal::Signal::SIGKILL);
+    script.wait().unwrap();
+    let _ = Command::new("pkill").args(["-f", "^sleep 47610"]).status();
+    project.fed(&["stop"]);
+
+    assert!(project.compose_projects().is_empty());
+    assert!(!network_exists(&stack), "{stack}_default");
+}
+
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker
+fn stopping_without_a_readable_compose_file_removes_the_network() {
+    let project = ComposeProject::new(47_620);
+    project.fed(&["start"]);
+    let stack = project.compose_projects().remove(0);
+
+    fs::write(project.dir.path().join("compose.yaml"), "services: [").unwrap();
+    let stopped = project.fed(&["stop"]);
+    assert!(stopped.contains("from state tracker"), "{stopped}");
+
+    assert!(project.compose_projects().is_empty());
+    assert!(!network_exists(&stack), "{stack}_default");
+}
+
+#[tokio::test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker
+async fn the_stack_of_a_deleted_isolated_checkout_goes_with_its_network() {
+    use fed::stack_cleanup::{Inventory, execute, owner_of, plan};
+
+    let mut project = ComposeProject::new(47_630);
+    project.fed(&["isolate", "enable"]);
+    project.fed(&["start"]);
+    let stack = project.compose_projects().remove(0);
+    let registry = StackRegistry::at(project.registry.path().to_path_buf());
+    let checkout = std::mem::replace(&mut project.dir, tempfile::tempdir().unwrap());
+    let path = checkout.path().to_path_buf();
+    drop(checkout);
+
+    let docker_client = fed::docker::DockerClient::new();
+    let inventory = Inventory::load(&docker_client).await.unwrap();
+    let mut decisions = plan(inventory, &|scope| owner_of(&registry, scope), None).remove;
+    // Nothing else on this machine is in this test's registry.
+    decisions.retain(|d| {
+        d.workdir()
+            .is_some_and(|dir| dir.ends_with(path.file_name().unwrap()))
+    });
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    let outcome = execute(&docker_client, Some(&registry), &decisions).await;
+
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(outcome.networks_removed, 1);
+    assert!(!network_exists(&stack), "{stack}_default");
+}

@@ -18,7 +18,13 @@ pub async fn stop_service_by_state(
     work_dir: &std::path::Path,
 ) -> StopResult {
     let mut result = if let Some(container_id) = state.container_id.as_deref() {
+        let docker = fed::docker::DockerClient::new();
+        // Ask before the container is gone.
+        let project = docker.compose_project_of(container_id).await;
         if graceful_docker_stop(container_id).await {
+            if let Some(project) = project {
+                remove_project_networks(&docker, &project).await;
+            }
             StopResult::Stopped
         } else {
             StopResult::Failed
@@ -53,6 +59,19 @@ pub async fn stop_service_by_state(
         }
     }
     result
+}
+
+/// Without the Compose file there is no `docker compose down`, so remove the
+/// networks of a fed project here once its last container is gone. Best effort.
+async fn remove_project_networks(docker: &fed::docker::DockerClient, project: &str) {
+    let Ok(networks) = docker.list_fed_networks().await else {
+        return;
+    };
+    for network in networks.iter().filter(|n| n.compose_project == project) {
+        if let Err(e) = docker.remove_unused_network(network).await {
+            tracing::warn!("Could not remove network '{}': {}", network.name, e);
+        }
+    }
 }
 
 /// Remove orphaned Docker containers for a work directory (no orchestrator needed).

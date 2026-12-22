@@ -33,12 +33,36 @@ pub struct FedContainer {
     /// `docker ps` state: `running`, `exited`, `created`, `paused`, ...
     pub state: String,
     pub created: Option<chrono::DateTime<chrono::Utc>>,
+    /// The Compose project it belongs to, when Compose made it.
+    pub compose_project: Option<String>,
 }
 
 impl FedContainer {
     pub fn is_running(&self) -> bool {
         matches!(self.state.as_str(), "running" | "restarting" | "paused")
     }
+}
+
+/// A network Compose made for a project of fed's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FedNetwork {
+    pub name: String,
+    pub compose_project: String,
+    pub created: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Compose names a project's own networks `<project>_<key>`. A network with a
+/// name of its own may be shared with other projects and is not listed.
+fn parse_network_line(line: &str) -> Option<FedNetwork> {
+    let mut parts = line.split('\t');
+    let name = parts.next()?.trim();
+    let project = parts.next()?.trim();
+    let own = name.strip_prefix(project)?.starts_with('_');
+    (project.starts_with("fed-") && own).then(|| FedNetwork {
+        name: name.to_string(),
+        compose_project: project.to_string(),
+        created: parse_created(parts.next().unwrap_or("")),
+    })
 }
 
 /// A volume fed created.
@@ -60,17 +84,24 @@ fn parse_container_line(line: &str) -> Option<FedContainer> {
     if id.is_empty() || name.is_empty() {
         return None;
     }
-    // "2026-11-18 16:20:11 +0100 CET": the zone name after the offset is noise.
-    let stamp: Vec<&str> = created.split_whitespace().take(3).collect();
-    let created = chrono::DateTime::parse_from_str(&stamp.join(" "), "%Y-%m-%d %H:%M:%S %z")
-        .ok()
-        .map(|t| t.with_timezone(&chrono::Utc));
+    let compose_project = parts.next().map(str::trim).filter(|p| !p.is_empty());
     Some(FedContainer {
         id: id.to_string(),
         name: name.to_string(),
         state: state.to_string(),
-        created,
+        created: parse_created(created),
+        compose_project: compose_project.map(str::to_string),
     })
+}
+
+/// A creation time as `docker ps` and `docker network ls` print it, such as
+/// "2026-11-18 16:20:11 +0100 CET". Networks add fractions of a second.
+fn parse_created(created: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    // The zone name after the offset is noise.
+    let stamp: Vec<&str> = created.split_whitespace().take(3).collect();
+    chrono::DateTime::parse_from_str(&stamp.join(" "), "%Y-%m-%d %H:%M:%S%.f %z")
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
 }
 
 /// Stderr text attributed to a build that exited non-zero. The runtime already
@@ -896,7 +927,8 @@ impl DockerClient {
                     "--filter",
                     FED_MANAGED_LABEL_FILTER,
                     "--format",
-                    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}",
+                    "{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}\t\
+                     {{.Label \"com.docker.compose.project\"}}",
                 ],
                 Duration::from_secs(30),
             )
@@ -942,6 +974,58 @@ impl DockerClient {
                 name,
             })
             .collect())
+    }
+
+    /// The networks Compose made for fed's projects. They carry no label of
+    /// fed's, only Compose's and the project's name.
+    pub async fn list_fed_networks(&self) -> Result<Vec<FedNetwork>, DockerError> {
+        let output = self
+            .run_success(
+                &[
+                    "network",
+                    "ls",
+                    "--filter",
+                    "label=com.docker.compose.project",
+                    "--format",
+                    "{{.Name}}\t{{.Label \"com.docker.compose.project\"}}\t{{.CreatedAt}}",
+                ],
+                Duration::from_secs(30),
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_network_line)
+            .collect())
+    }
+
+    /// The Compose project of a container, if Compose made it.
+    pub async fn compose_project_of(&self, container: &str) -> Option<String> {
+        let format = "{{index .Config.Labels \"com.docker.compose.project\"}}";
+        let args = ["inspect", "--format", format, container];
+        let output = self
+            .run_success(&args, Duration::from_secs(10))
+            .await
+            .ok()?;
+        let project = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!project.is_empty()).then_some(project)
+    }
+
+    /// Remove the network unless its project still has a container. A stopped
+    /// one needs the network to start again. Returns whether it was removed.
+    pub async fn remove_unused_network(&self, network: &FedNetwork) -> Result<bool, DockerError> {
+        let label = format!(
+            "label=com.docker.compose.project={}",
+            network.compose_project
+        );
+        let containers = self
+            .run_success(&["ps", "-aq", "--filter", &label], Duration::from_secs(20))
+            .await?;
+        if !containers.stdout.trim_ascii().is_empty() {
+            return Ok(false);
+        }
+        self.run_success(&["network", "rm", &network.name], Duration::from_secs(20))
+            .await?;
+        Ok(true)
     }
 
     /// Force-remove containers by id, with their anonymous volumes (`-v`).
@@ -1176,6 +1260,19 @@ mod inventory_tests {
         assert_eq!(c.name, "fed-iso-2a09648b-redis");
         assert!(!c.is_running());
         assert_eq!(c.created.unwrap().to_rfc3339(), "2026-11-18T15:20:11+00:00");
+    }
+
+    #[test]
+    fn only_the_networks_a_fed_project_named_are_listed() {
+        let line = |name: &str, project: &str| {
+            format!("{name}\t{project}\t2026-11-18 16:20:11.060641697 +0100 CET")
+        };
+        let network = parse_network_line(&line("fed-0a1b2c3d_default", "fed-0a1b2c3d")).unwrap();
+        assert_eq!(network.compose_project, "fed-0a1b2c3d");
+        assert!(network.created.is_some());
+        // Someone's own project, and a name that other projects may share.
+        assert!(parse_network_line(&line("shop_default", "shop")).is_none());
+        assert!(parse_network_line(&line("edge", "fed-0a1b2c3d")).is_none());
     }
 
     #[test]

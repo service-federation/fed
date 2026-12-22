@@ -26,7 +26,7 @@
 //! stopped stack is only its volumes, dated when they were first made.
 
 use crate::docker::DockerClient;
-use crate::docker::client::{FedContainer, FedVolume};
+use crate::docker::client::{FedContainer, FedNetwork, FedVolume};
 use crate::stack_registry::{
     CheckoutState, StackEntry, StackKind, StackRegistry, checkout_state, scope_of_docker_name,
 };
@@ -40,6 +40,7 @@ pub struct Group {
     pub scope: String,
     pub containers: Vec<FedContainer>,
     pub volumes: Vec<FedVolume>,
+    pub networks: Vec<FedNetwork>,
 }
 
 impl Group {
@@ -55,6 +56,7 @@ impl Group {
             .iter()
             .map(|c| c.created)
             .chain(self.volumes.iter().map(|v| v.created))
+            .chain(self.networks.iter().map(|n| n.created))
             .collect();
         times?.into_iter().max()
     }
@@ -70,7 +72,11 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    pub fn build(containers: Vec<FedContainer>, volumes: Vec<FedVolume>) -> Self {
+    pub fn build(
+        containers: Vec<FedContainer>,
+        volumes: Vec<FedVolume>,
+        networks: Vec<FedNetwork>,
+    ) -> Self {
         let mut inv = Inventory::default();
         for c in containers {
             match scope_of_docker_name(&c.name) {
@@ -82,6 +88,23 @@ impl Inventory {
             match scope_of_docker_name(&v.name) {
                 Some(scope) => inv.group(&scope).volumes.push(v),
                 None => inv.unscoped_volumes += 1,
+            }
+        }
+        for n in networks {
+            // A throwaway stack's project names the scope. An isolated checkout
+            // keeps the project it had, so its containers have to tell.
+            let scope = scope_of_docker_name(&n.name).or_else(|| {
+                let mut users = inv.groups.values().filter(|group| {
+                    group
+                        .containers
+                        .iter()
+                        .any(|c| c.compose_project.as_ref() == Some(&n.compose_project))
+                });
+                let only = users.next()?.scope.clone();
+                users.next().is_none().then_some(only)
+            });
+            if let Some(scope) = scope {
+                inv.group(&scope).networks.push(n);
             }
         }
         inv
@@ -100,6 +123,7 @@ impl Inventory {
         Ok(Self::build(
             docker.list_fed_containers().await?,
             docker.list_fed_volumes().await?,
+            docker.list_fed_networks().await?,
         ))
     }
 }
@@ -307,13 +331,14 @@ pub fn plan(
 pub struct Outcome {
     pub containers_removed: usize,
     pub volumes_removed: usize,
+    pub networks_removed: usize,
     pub failures: Vec<String>,
     /// Scopes fully cleaned up, whose registry entry was dropped.
     pub scopes_cleared: usize,
 }
 
 /// Remove the scopes in `decisions`: containers first (a volume a container
-/// still references cannot go), then volumes. A scope's registry entry is dropped
+/// still references cannot go), then volumes and networks. A scope's registry entry is dropped
 /// only when nothing of it failed to go, so a half-cleaned script run is found
 /// again by the next sweep.
 pub async fn execute(
@@ -345,6 +370,13 @@ pub async fn execute(
                     String::from_utf8_lossy(&o.stderr).trim()
                 )),
                 Err(e) => out.failures.push(format!("volume {}: {e}", v.name)),
+            }
+        }
+        for n in &d.group.networks {
+            match docker.remove_unused_network(n).await {
+                Ok(true) => out.networks_removed += 1,
+                Ok(false) => {}
+                Err(e) => out.failures.push(format!("network {}: {e}", n.name)),
             }
         }
         if out.failures.len() == failed_before {
@@ -439,11 +471,14 @@ pub async fn sweep_dead_script_runs(registry: &StackRegistry) -> usize {
         })
         .collect();
     let outcome = execute(&docker, Some(registry), &decisions).await;
-    if outcome.containers_removed + outcome.volumes_removed > 0 {
+    let removed = outcome.containers_removed + outcome.volumes_removed + outcome.networks_removed;
+    if removed > 0 {
         tracing::info!(
-            "Removed {} container(s) and {} volume(s) left by {} isolated script run(s) that died",
+            "Removed {} container(s), {} volume(s) and {} network(s) left by {} isolated script \
+             run(s) that died",
             outcome.containers_removed,
             outcome.volumes_removed,
+            outcome.networks_removed,
             decisions.len()
         );
     }
@@ -461,6 +496,7 @@ mod tests {
             name: name.to_string(),
             state: state.to_string(),
             created: Some(Utc::now() - chrono::Duration::days(30)),
+            compose_project: None,
         }
     }
 
@@ -491,6 +527,7 @@ mod tests {
             scope: "iso-aaaaaaaa".into(),
             containers: containers.iter().map(|(n, s)| container(n, s)).collect(),
             volumes: volumes.iter().map(|v| volume(v)).collect(),
+            networks: Vec::new(),
         }
     }
 
@@ -627,6 +664,52 @@ mod tests {
     }
 
     #[test]
+    fn a_network_joins_the_stack_that_its_name_or_its_project_points_to() {
+        let in_project = |name: &str, project: &str| FedContainer {
+            compose_project: Some(project.to_string()),
+            ..container(name, "exited")
+        };
+        let network = |project: &str| FedNetwork {
+            name: format!("{project}_default"),
+            compose_project: project.to_string(),
+            created: None,
+        };
+        let inventory = Inventory::build(
+            vec![
+                in_project("fed-iso-aaaaaaaa-pg", "fed-11111111"),
+                in_project("fed-iso-bbbbbbbb-pg", "fed-22222222"),
+                in_project("fed-iso-cccccccc-pg", "fed-22222222"),
+            ],
+            Vec::new(),
+            vec![
+                // A script run that left nothing but its network.
+                network("fed-iso-dddddddd-33333333"),
+                // An isolated checkout.
+                network("fed-11111111"),
+                // Two stacks use it, so neither may take it.
+                network("fed-22222222"),
+                // A checkout's own stack, which fed does not prune.
+                network("fed-44444444"),
+            ],
+        );
+        let networks: Vec<(&str, &str)> = inventory
+            .groups
+            .values()
+            .flat_map(|group| {
+                let names = group.networks.iter().map(|n| n.name.as_str());
+                names.map(|name| (group.scope.as_str(), name))
+            })
+            .collect();
+        assert_eq!(
+            networks,
+            [
+                ("iso-aaaaaaaa", "fed-11111111_default"),
+                ("iso-dddddddd", "fed-iso-dddddddd-33333333_default"),
+            ]
+        );
+    }
+
+    #[test]
     fn the_plan_groups_resources_by_scope_and_ignores_what_has_no_scope() {
         let inventory = Inventory::build(
             vec![
@@ -640,6 +723,7 @@ mod tests {
                 volume("fed-0a1b2c3d-pgdata"),
                 volume("fed-weird"),
             ],
+            Vec::new(),
         );
         assert_eq!(inventory.groups.len(), 2);
         assert_eq!(inventory.unscoped_containers, 1);
