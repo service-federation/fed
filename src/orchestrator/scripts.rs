@@ -651,6 +651,22 @@ fn descendants_from_ps(ps: &str, root: i32) -> Vec<i32> {
     found
 }
 
+/// Kill `root` and everything it started.
+#[cfg(unix)]
+pub(super) fn kill_process_tree(root: u32) {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    let root = root as i32;
+    // Stopped first, so that it cannot start more while the table is read.
+    let _ = kill(Pid::from_raw(root), Signal::SIGSTOP);
+    let mut tree = descendants_from_ps(&process_table(), root);
+    tree.push(root);
+    for pid in tree {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
 /// The script process and its descendants, each with its start time.
 #[cfg(unix)]
 fn script_tree(ps: &str) -> Vec<(i32, String)> {
