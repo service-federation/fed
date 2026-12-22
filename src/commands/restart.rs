@@ -36,6 +36,7 @@ pub async fn run_restart(
         let outcome = orchestrator.restart_all().await?;
         report_restart_outcome(&outcome, true, out);
     } else {
+        super::reject_unknown_tags(config, &services)?;
         // Expand tag references (e.g., @backend) into service names
         let services_to_restart = config.expand_service_selection(&services);
 

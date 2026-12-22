@@ -1066,7 +1066,13 @@ async fn stop_unresolved(
     out.warning(&format!(
         "Warning: Config could not be resolved ({error}), stopping from state tracker"
     ));
+    commands::reject_unknown_tags(config, services)?;
     let services = config.expand_service_selection(services);
+    if !services.is_empty() {
+        let mut state = fed::state::StateTracker::new(work_dir.to_path_buf()).await?;
+        state.initialize().await?;
+        commands::reject_unknown_services(config, &services, &state.get_services().await)?;
+    }
     commands::run_stop_from_state(work_dir, services, out).await
 }
 

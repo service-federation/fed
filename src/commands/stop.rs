@@ -102,32 +102,12 @@ pub async fn run_stop(
         }
         orchestrator.cleanup().await;
     } else {
+        super::reject_unknown_tags(config, &services)?;
         // Expand tag references (e.g., @backend) into service names
         let services_to_stop = config.expand_service_selection(&services);
 
-        // Reject unknown names up front — a typo'd name must not report success.
-        // Services running from an older config live in state, so accept those too.
         let state_services = orchestrator.state_tracker.read().await.get_services().await;
-        let unknown: Vec<&String> = services_to_stop
-            .iter()
-            .filter(|name| {
-                !config.services.contains_key(*name) && !state_services.contains_key(*name)
-            })
-            .collect();
-        if let Some(name) = unknown.first() {
-            let mut msg = super::suggest::with_did_you_mean(
-                &format!("Service '{}' not found.", name),
-                name,
-                config.services.keys().map(String::as_str),
-            );
-            msg.push_str("\n\nConfigured services:");
-            let mut names: Vec<_> = config.services.keys().collect();
-            names.sort();
-            for n in names {
-                msg.push_str(&format!("\n  - {}", n));
-            }
-            anyhow::bail!(msg);
-        }
+        reject_unknown_services(config, &services_to_stop, &state_services)?;
 
         let mut failures: Vec<(String, String)> = Vec::new();
         for service in services_to_stop {
@@ -180,6 +160,33 @@ pub async fn run_stop(
     out.success("Services stopped");
 
     Ok(())
+}
+
+/// Reject unknown names up front: a typo'd name must not report success.
+/// Services running from an older config live in state, so accept those too.
+pub fn reject_unknown_services(
+    config: &Config,
+    services: &[String],
+    state_services: &std::collections::HashMap<String, fed::state::ServiceState>,
+) -> anyhow::Result<()> {
+    let Some(name) = services
+        .iter()
+        .find(|name| !config.services.contains_key(*name) && !state_services.contains_key(*name))
+    else {
+        return Ok(());
+    };
+    let mut msg = super::suggest::with_did_you_mean(
+        &format!("Service '{}' not found.", name),
+        name,
+        config.services.keys().map(String::as_str),
+    );
+    msg.push_str("\n\nConfigured services:");
+    let mut names: Vec<_> = config.services.keys().collect();
+    names.sort();
+    for n in names {
+        msg.push_str(&format!("\n  - {}", n));
+    }
+    anyhow::bail!(msg)
 }
 
 pub(crate) fn state_status_is_active(status: Status) -> bool {
@@ -272,6 +279,13 @@ pub async fn run_stop_from_state(
     services: Vec<String>,
     out: &dyn UserOutput,
 ) -> anyhow::Result<()> {
+    if let Some(tag) = services.iter().find(|name| name.starts_with('@')) {
+        anyhow::bail!(
+            "'{tag}' cannot be looked up, because the config does not load. Name the services, \
+             or run `fed stop` to stop all of them."
+        );
+    }
+
     // Whole-project fallback stop: quiesce the supervisor BEFORE any
     // desired-state write or kill, for the same in-flight-restart race the
     // normal run_stop path guards against. Partial stops rely on
