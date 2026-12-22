@@ -37,7 +37,7 @@ mod validate;
 mod variant;
 mod workspace;
 
-pub(crate) mod suggest;
+pub(crate) use fed::suggest;
 
 pub use auth::{run_login, run_logout, run_whoami};
 pub use build::run_build;
