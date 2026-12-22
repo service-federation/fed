@@ -2011,3 +2011,28 @@ fn missing_startup_message_is_only_mentioned_by_validate() {
         assert!(!text.contains("startup_message"), "{command}: {text}");
     }
 }
+
+#[test]
+fn an_ignored_variant_is_warned_about_once() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "services:\n  web:\n    default_variant: a\n    variants:\n      a:\n        process: exec sleep 300\nentrypoint: web\n",
+    )
+    .unwrap();
+    let fed = |args: &[&str]| {
+        let output = Command::new(fed_binary())
+            .args(["-w", temp_dir.path().to_str().unwrap()])
+            .args(args)
+            .env("HOME", temp_dir.path())
+            .env("FED_STACK_REGISTRY_DIR", temp_dir.path().join("stacks"))
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let set = fed(&["variant", "set", "nosuch"]);
+    assert_eq!(set.matches("'nosuch' variant").count(), 1, "{set}");
+}
