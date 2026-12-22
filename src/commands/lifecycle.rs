@@ -152,7 +152,7 @@ async fn graceful_process_kill_impl(pid: u32, hosted: bool) -> bool {
             if hosted {
                 signal::killpg(nix_pid, None).is_ok()
             } else {
-                signal::kill(nix_pid, None).is_ok()
+                fed::error::process_runs(nix_pid)
             }
         };
 
