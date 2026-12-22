@@ -536,7 +536,11 @@ fn api_error(status: reqwest::StatusCode, context: &str) -> Error {
     let hint = match status.as_u16() {
         401 => " Your login is invalid or revoked. Run `fed login`.",
         403 => " You no longer have access. Ask an org admin.",
-        404 => " The org or project does not exist. Check `fed link`.",
+        // The server answers 404 to non-members too, so that it does not tell
+        // them which orgs exist.
+        404 => {
+            " The org or project does not exist, or you are not a member of the org. Check `fed link`, or ask an org admin."
+        }
         // The server saw our x-fed-version header (or its absence) and refused:
         // this build no longer speaks the protocol it requires.
         426 => {
@@ -1122,7 +1126,7 @@ fn classify_send_error(url: &str, e: &reqwest::Error) -> VaultFailure {
 
 type VaultResult = std::result::Result<HashMap<String, String>, VaultFailure>;
 
-/// The server answers for at most this many names in one request.
+/// The server does not answer a longer list of names in full.
 const NAMES_PER_REQUEST: usize = 100;
 
 async fn fetch_values_inner(
@@ -1606,6 +1610,13 @@ mod tests {
         let values = fetch_values_inner(&creds, &link, &names).await.unwrap();
 
         assert_eq!(values.len(), 205);
+    }
+
+    /// The server answers 404 to someone removed from the org.
+    #[test]
+    fn a_404_mentions_membership() {
+        let err = api_error(reqwest::StatusCode::NOT_FOUND, "listing secrets").to_string();
+        assert!(err.contains("not a member"), "{err}");
     }
 
     /// A vault request answered with 426 Upgrade Required must tell the user
