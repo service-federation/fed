@@ -115,10 +115,11 @@ impl SqliteStateTracker {
     pub async fn batch_increment_restart_counts(&mut self, service_ids: Vec<String>) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
 
+        // `consecutive_failures` stays: a restart is not yet a recovery.
         self.with_transaction(move |tx| {
             for service_id in &service_ids {
                 tx.execute(
-                    "UPDATE services SET restart_count = restart_count + 1, last_restart_at = ?1, consecutive_failures = 0 WHERE id = ?2",
+                    "UPDATE services SET restart_count = restart_count + 1, last_restart_at = ?1 WHERE id = ?2",
                     rusqlite::params![&now, service_id],
                 )?;
             }

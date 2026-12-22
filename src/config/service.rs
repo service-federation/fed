@@ -446,8 +446,8 @@ impl Service {
     /// non-zero container exit, while fed's own liveness check treats any
     /// death — including a clean exit — as needing restart; and Docker's
     /// retry counter is a lifetime count that never resets on a healthy run,
-    /// while fed's `consecutive_failures` resets on every successful health
-    /// check. Piping `max_retries` straight through as Docker's `N` would
+    /// while fed's `consecutive_failures` resets once a service has recovered.
+    /// Piping `max_retries` straight through as Docker's `N` would
     /// silently exhaust Docker's own safety net during ordinary operation,
     /// well before the host-reboot scenario the native flag exists to
     /// protect against. fed's own supervisor already fully implements

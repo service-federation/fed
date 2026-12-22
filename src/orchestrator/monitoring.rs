@@ -652,6 +652,45 @@ async fn restart_single_service(
     }
 }
 
+/// What the monitoring loop remembers between health check cycles.
+#[derive(Default)]
+struct RestartMemory {
+    /// Since when each service has been healthy without a break.
+    healthy_since: HashMap<String, tokio::time::Instant>,
+    /// Dependencies whose current failure was already passed on to dependents.
+    handled_failures: HashSet<String>,
+}
+
+/// Note which services are healthy now, and return those that have been so
+/// long enough to get their `max_retries` back: the circuit breaker's window.
+/// One healthy check is not enough, or a service that crashes after a few
+/// seconds would be restarted without limit.
+fn recovered_services(
+    healthy: &[String],
+    unhealthy: &[String],
+    healthy_since: &mut HashMap<String, tokio::time::Instant>,
+    config: &Config,
+) -> Vec<String> {
+    let now = tokio::time::Instant::now();
+    for name in unhealthy {
+        healthy_since.remove(name);
+    }
+    healthy
+        .iter()
+        .filter(|name| {
+            let window = config
+                .services
+                .get(*name)
+                .and_then(|s| s.circuit_breaker.clone())
+                .unwrap_or_default()
+                .window_secs;
+            let since = *healthy_since.entry((*name).clone()).or_insert(now);
+            now.duration_since(since) >= Duration::from_secs(window)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Execute a complete health check cycle.
 ///
 /// This function orchestrates:
@@ -678,7 +717,7 @@ async fn execute_health_check_cycle(
     probe_failures: &mut HashMap<String, u32>,
     next_probes: &mut HashMap<String, tokio::time::Instant>,
     start_grace: &mut HashMap<String, tokio::time::Instant>,
-    handled_failures: &mut HashSet<String>,
+    memory: &mut RestartMemory,
 ) {
     // Check all services concurrently
     let mut health_results =
@@ -723,16 +762,25 @@ async fn execute_health_check_cycle(
     // Extract unhealthy names for batch update and dependency propagation
     let unhealthy_names: Vec<String> = unhealthy.iter().map(|(n, _)| n.clone()).collect();
 
+    let recovered = recovered_services(
+        &healthy_names,
+        &unhealthy_names,
+        &mut memory.healthy_since,
+        config,
+    );
+
     // Batch update health status with single lock acquisition
     let failure_counts = {
         let mut tracker = state_tracker.write().await;
         tracker
-            .batch_health_update(healthy_names.clone(), unhealthy_names.clone())
+            .batch_health_update(recovered, unhealthy_names.clone())
             .await
             .unwrap_or_default()
     };
 
-    handled_failures.retain(|name| !healthy_names.contains(name));
+    memory
+        .handled_failures
+        .retain(|name| !healthy_names.contains(name));
 
     // Close circuit breakers and clear restart history for healthy services
     if !healthy_names.is_empty() {
@@ -902,7 +950,7 @@ async fn execute_health_check_cycle(
                     tokio::time::Instant::now() + start_period,
                 );
                 // A new process, so a later failure is a new one.
-                handled_failures.remove(&service_name);
+                memory.handled_failures.remove(&service_name);
                 successful_restarts.push(service_name);
             }
         } else if !matches!(restart_policy, RestartPolicy::No) {
@@ -933,7 +981,7 @@ async fn execute_health_check_cycle(
             state_tracker,
             config,
             cancel_token,
-            handled_failures,
+            &mut memory.handled_failures,
         )
         .await;
         for name in restarted {
@@ -1154,8 +1202,7 @@ async fn run_monitoring_loop(
     // `fed start` may have handed them over before their healthcheck passed.
     let mut start_grace: HashMap<String, tokio::time::Instant> = HashMap::new();
     let mut start_grace_seeded = false;
-    // Dependencies whose current failure was already passed on to dependents.
-    let mut handled_failures = HashSet::new();
+    let mut memory = RestartMemory::default();
 
     // Wake often enough for the shortest configured interval. Per-service
     // deadlines prevent longer-interval probes from running on every tick;
@@ -1230,7 +1277,7 @@ async fn run_monitoring_loop(
                         &mut probe_failures,
                         &mut next_probes,
                         &mut start_grace,
-                        &mut handled_failures,
+                        &mut memory,
                     )
                     .await;
                 })
@@ -2065,7 +2112,7 @@ mod tests {
             &mut failures,
             &mut next,
             &mut HashMap::new(),
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -2089,7 +2136,7 @@ mod tests {
             &mut failures,
             &mut next,
             &mut HashMap::new(),
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(failures["amber"], 1);
@@ -2112,7 +2159,7 @@ mod tests {
                 &mut failures,
                 &mut next,
                 &mut HashMap::new(),
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .await;
             assert_eq!(
@@ -2135,5 +2182,101 @@ mod tests {
         let mut results = check_all_services(&services, None, &registry, &mut next).await;
         apply_probe_retries(&mut results, &config, &mut failures, &mut HashMap::new());
         assert_eq!(results[0].is_healthy, Some(false));
+    }
+
+    /// A process that dies as soon as it has passed one health check.
+    struct CrashingManager {
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceManager for CrashingManager {
+        async fn start(&mut self) -> Result<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn kill(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn health(&self) -> Result<bool> {
+            Ok(self.alive.load(Ordering::SeqCst))
+        }
+        fn status(&self) -> Status {
+            Status::Running
+        }
+        fn name(&self) -> &str {
+            "worker"
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn max_retries_counts_restarts_until_the_service_has_recovered() {
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let services: ServicesMap = Arc::new(RwLock::new(HashMap::from([(
+            "worker".to_string(),
+            Arc::new(Mutex::new(Box::new(CrashingManager {
+                alive: alive.clone(),
+                starts: starts.clone(),
+            }) as Box<dyn ServiceManager>)) as ServiceEntry,
+        )])));
+        let mut config = Config::default();
+        config.services.insert(
+            "worker".into(),
+            crate::config::Service {
+                restart: Some(RestartPolicy::OnFailure {
+                    max_retries: Some(1),
+                }),
+                circuit_breaker: Some(crate::config::CircuitBreakerConfig {
+                    window_secs: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(RwLock::new(restart_tracker(dir.path()).await));
+        let registry = Arc::new(RwLock::new(HashMap::new()));
+        let token = CancellationToken::new();
+        let mut memory = RestartMemory::default();
+        let mut cycle = async |crash: bool| {
+            if crash {
+                alive.store(false, Ordering::SeqCst);
+            }
+            execute_health_check_cycle(
+                &services,
+                &tracker,
+                &config,
+                &token,
+                None,
+                &registry,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut memory,
+            )
+            .await;
+            starts.load(Ordering::SeqCst)
+        };
+
+        assert_eq!(cycle(true).await, 1);
+        // Healthy for one check, then dead again: the retry is used up.
+        cycle(false).await;
+        assert_eq!(cycle(true).await, 1);
+
+        // Back up, and healthy for longer than the window.
+        alive.store(true, Ordering::SeqCst);
+        cycle(false).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        cycle(false).await;
+        assert_eq!(cycle(true).await, 2);
     }
 }
