@@ -666,6 +666,7 @@ async fn execute_health_check_cycle(
     probe_failures: &mut HashMap<String, u32>,
     next_probes: &mut HashMap<String, tokio::time::Instant>,
     start_grace: &mut HashMap<String, tokio::time::Instant>,
+    handled_failures: &mut HashSet<String>,
 ) {
     // Check all services concurrently
     let mut health_results =
@@ -718,6 +719,8 @@ async fn execute_health_check_cycle(
             .await
             .unwrap_or_default()
     };
+
+    handled_failures.retain(|name| !healthy_names.contains(name));
 
     // Close circuit breakers and clear restart history for healthy services
     if !healthy_names.is_empty() {
@@ -886,6 +889,8 @@ async fn execute_health_check_cycle(
                     service_name.clone(),
                     tokio::time::Instant::now() + start_period,
                 );
+                // A new process, so a later failure is a new one.
+                handled_failures.remove(&service_name);
                 successful_restarts.push(service_name);
             }
         } else if !matches!(restart_policy, RestartPolicy::No) {
@@ -910,8 +915,25 @@ async fn execute_health_check_cycle(
 
     // Handle dependency health propagation if there are unhealthy services
     if !unhealthy_names.is_empty() {
-        handle_dependency_health_propagation(&unhealthy_names, services, state_tracker, config)
-            .await;
+        let restarted = handle_dependency_health_propagation(
+            &unhealthy_names,
+            services,
+            state_tracker,
+            config,
+            cancel_token,
+            handled_failures,
+        )
+        .await;
+        for name in restarted {
+            probe_failures.remove(&name);
+            next_probes.remove(&name);
+            if let Some(service) = config.services.get(&name) {
+                start_grace.insert(
+                    name,
+                    tokio::time::Instant::now() + service.start_period_or_default(),
+                );
+            }
+        }
     }
 }
 
@@ -924,12 +946,20 @@ async fn execute_health_check_cycle(
 /// - Ignore: Do nothing
 ///
 /// This is called after health checks complete to propagate dependency failures.
+/// A dependent is restarted once per failure, listed in `handled_failures`, so
+/// a dependency that stays down does not restart it on every cycle.
+///
+/// Returns the dependents that were restarted.
 async fn handle_dependency_health_propagation(
     unhealthy_services: &[String],
     services: &ServicesMap,
     state_tracker: &StateTrackerRef,
     config: &Config,
-) {
+    cancel_token: &CancellationToken,
+    handled_failures: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut restarted = Vec::new();
+
     // Build reverse dependency map: dependency -> dependents
     let mut reverse_deps: HashMap<String, Vec<(String, DependencyFailurePolicy)>> = HashMap::new();
 
@@ -946,6 +976,7 @@ async fn handle_dependency_health_propagation(
 
     // For each unhealthy service, check its dependents
     for failed_service in unhealthy_services {
+        let new_failure = handled_failures.insert(failed_service.clone());
         if let Some(dependents) = reverse_deps.get(failed_service) {
             for (dependent_name, policy) in dependents {
                 // Check if dependent is currently running
@@ -1003,67 +1034,34 @@ async fn handle_dependency_health_propagation(
                         }
                     }
                     DependencyFailurePolicy::Restart => {
+                        if !new_failure {
+                            continue;
+                        }
                         tracing::warn!(
                             "Dependency '{}' failed - restarting dependent service '{}'",
                             failed_service,
                             dependent_name
                         );
 
-                        // Find the service manager and restart it
                         let manager_opt = {
                             let svcs = services.read().await;
                             svcs.get(dependent_name).map(Arc::clone)
                         };
 
-                        if let Some(manager_arc) = manager_opt {
-                            // LOCK ORDER: scope manager mutex, release it,
-                            // then acquire state_tracker separately.
-                            let stop_result = {
-                                let mut manager = manager_arc.lock().await;
-                                manager.stop().await
-                            };
-                            // manager lock released
-
-                            if let Err(e) = &stop_result {
-                                tracing::error!(
-                                    "Failed to stop dependent service '{}' for restart: {}",
-                                    dependent_name,
-                                    e,
-                                );
-                                continue;
-                            }
-
-                            // Update state to Stopped
-                            {
-                                let mut tracker = state_tracker.write().await;
-                                let _ = tracker
-                                    .update_service_status(dependent_name, Status::Stopped)
-                                    .await;
-                            }
-
-                            // LOCK ORDER: same pattern — scope mutex, then
-                            // acquire state_tracker.
-                            let start_result = {
-                                let mut manager = manager_arc.lock().await;
-                                manager.start().await
-                            };
-                            // manager lock released
-
-                            match start_result {
-                                Ok(_) => {
-                                    let mut tracker = state_tracker.write().await;
-                                    let _ = tracker
-                                        .update_service_status(dependent_name, Status::Starting)
-                                        .await;
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to restart dependent service '{}': {}",
-                                        dependent_name,
-                                        e
-                                    );
-                                }
-                            }
+                        // The same restart as for a crash, which records the
+                        // new process so that `fed stop` can find it. No
+                        // backoff: the dependent did not fail.
+                        if let Some(manager_arc) = manager_opt
+                            && restart_single_service(
+                                dependent_name,
+                                &manager_arc,
+                                0,
+                                state_tracker,
+                                cancel_token,
+                            )
+                            .await
+                        {
+                            restarted.push(dependent_name.clone());
                         }
                     }
                     DependencyFailurePolicy::Ignore => {
@@ -1078,6 +1076,8 @@ async fn handle_dependency_health_propagation(
             }
         }
     }
+
+    restarted
 }
 
 /// Add small random jitter to health check interval.
@@ -1134,6 +1134,8 @@ async fn run_monitoring_loop(
     // `fed start` may have handed them over before their healthcheck passed.
     let mut start_grace: HashMap<String, tokio::time::Instant> = HashMap::new();
     let mut start_grace_seeded = false;
+    // Dependencies whose current failure was already passed on to dependents.
+    let mut handled_failures = HashSet::new();
 
     // Wake often enough for the shortest configured interval. Per-service
     // deadlines prevent longer-interval probes from running on every tick;
@@ -1208,6 +1210,7 @@ async fn run_monitoring_loop(
                         &mut probe_failures,
                         &mut next_probes,
                         &mut start_grace,
+                        &mut handled_failures,
                     )
                     .await;
                 })
@@ -2042,6 +2045,7 @@ mod tests {
             &mut failures,
             &mut next,
             &mut HashMap::new(),
+            &mut HashSet::new(),
         )
         .await;
         assert_eq!(
@@ -2065,6 +2069,7 @@ mod tests {
             &mut failures,
             &mut next,
             &mut HashMap::new(),
+            &mut HashSet::new(),
         )
         .await;
         assert_eq!(failures["amber"], 1);
@@ -2087,6 +2092,7 @@ mod tests {
                 &mut failures,
                 &mut next,
                 &mut HashMap::new(),
+                &mut HashSet::new(),
             )
             .await;
             assert_eq!(
