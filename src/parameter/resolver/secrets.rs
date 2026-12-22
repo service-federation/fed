@@ -750,6 +750,7 @@ impl Resolver {
             &kept_values,
             &known,
             &as_data,
+            Some(&work_dir),
         )?;
 
         let mut generated: Vec<(String, String)> = Vec::new();

@@ -581,6 +581,7 @@ impl Resolver {
                 &HashMap::new(),        // Non-secrets have no persisted values.
                 &parameters,            // Already-resolved params (ports, secrets, defaults).
                 &self.sensitive_params, // Never read by the shell as a command.
+                self.work_dir.as_deref(),
             )?;
             for result in generate_results {
                 if result.was_generated {
