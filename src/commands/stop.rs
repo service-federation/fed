@@ -384,10 +384,13 @@ pub async fn run_stop_from_state(
         tracker.save().await?;
     }
 
-    // Also remove any orphaned containers not in state DB
-    let removed = remove_orphan_containers_for_workdir(work_dir).await;
-    if removed > 0 {
-        out.status(&format!("Removed {} orphaned container(s)", removed));
+    // Also remove any orphaned containers not in state DB. The sweep takes every
+    // container of the checkout, so not when only some services are to stop.
+    if services.is_empty() {
+        let removed = remove_orphan_containers_for_workdir(work_dir).await;
+        if removed > 0 {
+            out.status(&format!("Removed {} orphaned container(s)", removed));
+        }
     }
 
     if !failed.is_empty() {
