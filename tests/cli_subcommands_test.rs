@@ -2071,3 +2071,35 @@ fn completions_end_quietly_when_the_reader_has_gone() {
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.is_empty(), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_build_outside_a_repository_does_not_warn_about_uncommitted_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new().unwrap();
+    let docker = temp_dir.path().join("docker");
+    std::fs::write(&docker, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        temp_dir.path().join("fed.yaml"),
+        "services:\n  web:\n    process: sleep 1\n    build:\n      image: web\n",
+    )
+    .unwrap();
+
+    for command in [&["build"][..], &["docker", "build"][..]] {
+        let output = Command::new(fed_binary())
+            .args(command)
+            .current_dir(temp_dir.path())
+            .env("GIT_CEILING_DIRECTORIES", temp_dir.path().parent().unwrap())
+            .env("FED_CONTAINER_RUNTIME", &docker)
+            .env("FED_NON_INTERACTIVE", "1")
+            .output()
+            .expect("Failed to run fed");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // There is no commit hash to tag with here, and that is the only complaint.
+        assert!(stderr.contains("Use --tag"), "{stderr}");
+        assert!(!stderr.contains("Warning: Git"), "{stderr}");
+    }
+}
