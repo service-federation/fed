@@ -812,12 +812,14 @@ impl Orchestrator {
         // get_service (which does not filter on status) to recover its
         // desired_state.
         for service_id in &newly_stale {
-            let desired_state = {
+            let (desired_state, failures) = {
                 let tracker = self.state_tracker.read().await;
                 tracker
                     .get_service(service_id)
                     .await
-                    .map(|s| s.desired_state)
+                    .map_or((None, 0), |s| {
+                        (Some(s.desired_state), s.consecutive_failures)
+                    })
             };
 
             if desired_state != Some(DesiredState::Running) {
@@ -835,7 +837,9 @@ impl Orchestrator {
                 .and_then(|s| s.restart.clone())
                 .unwrap_or(RestartPolicy::No);
 
-            if matches!(restart_policy, RestartPolicy::No) {
+            // A service that used up its `max_retries` stays down when a new
+            // supervisor takes over.
+            if !super::monitoring::should_restart_service(&restart_policy, failures + 1) {
                 continue;
             }
 
@@ -866,6 +870,16 @@ impl Orchestrator {
                     // LOCK ORDER: state_tracker before service mutex (see
                     // monitoring.rs's lock_order.rs note).
                     let mut tracker = self.state_tracker.write().await;
+                    if let Err(e) = tracker
+                        .batch_health_update(Vec::new(), vec![service_name.to_string()])
+                        .await
+                    {
+                        tracing::warn!(
+                            "Supervisor attach: failed to count the failure of '{}': {}",
+                            service_name,
+                            e
+                        );
+                    }
                     if let Err(e) = tracker.record_restart(service_name).await {
                         tracing::warn!(
                             "Supervisor attach: failed to record restart for '{}': {}",
