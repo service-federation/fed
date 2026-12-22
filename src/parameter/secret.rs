@@ -436,7 +436,7 @@ pub fn load_cache_stamps(path: &Path) -> HashMap<String, u64> {
 /// read of the cache file.
 ///
 /// A cache filled from another vault project than `current` counts as empty.
-/// One written before fed 8.5 does not say where it came from and is used.
+/// One written by an older fed does not say where it came from and is used.
 ///
 /// Reading values and stamps in two separate `read_to_string` calls opens a
 /// race: the cache is replaced atomically (temp file + rename), so a rotation
@@ -465,7 +465,7 @@ pub fn load_cache_values_and_stamps(
     (values, stamps)
 }
 
-/// fed 8.4 and earlier left `$` unescaped in the cache and wrote a carriage
+/// Older versions of fed left `$` unescaped in the cache and wrote a carriage
 /// return as `\r`, so dotenvy expanded the first and rejected the second.
 /// Rewrite such a line into what [`encode_env_value`] writes now, so it reads
 /// back as the value the vault sent. A current line comes out unchanged.
@@ -938,7 +938,7 @@ mod tests {
         assert_eq!(read(&web).len(), 1);
         assert!(read(&source(None, "catalog")).is_empty());
 
-        // A cache from before fed 8.5 says nothing about where it is from.
+        // A cache from an older fed says nothing about where it is from.
         std::fs::write(&path, "A=va\n").unwrap();
         assert_eq!(read(&web).len(), 1);
     }
