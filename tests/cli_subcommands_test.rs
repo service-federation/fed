@@ -2055,3 +2055,19 @@ fn a_misspelt_dependency_is_not_reported_as_a_removed_one() {
     assert!(stderr.contains("Did you mean 'db'?"), "{stderr}");
     assert!(!stderr.contains("remove this line"), "{stderr}");
 }
+
+#[test]
+fn completions_end_quietly_when_the_reader_has_gone() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let output = Command::new(fed_binary())
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .expect("Failed to run fed");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+}

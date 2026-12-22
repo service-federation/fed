@@ -324,7 +324,15 @@ async fn run() -> anyhow::Result<()> {
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
-            clap_complete::generate(*shell, &mut cmd, bin_name, &mut std::io::stdout());
+            // `generate` panics when a write fails, so it writes to memory. A reader
+            // that closed the pipe early, such as `head`, has all it wanted.
+            let mut script = Vec::new();
+            clap_complete::generate(*shell, &mut cmd, bin_name, &mut script);
+            if let Err(error) = std::io::Write::write_all(&mut std::io::stdout(), &script)
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error.into());
+            }
             return Ok(());
         }
         Commands::Doctor => {
