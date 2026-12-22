@@ -1180,3 +1180,63 @@ services:
     assert!(web_after.is_some(), "web was left stopped\n{log}");
     assert_ne!(web_after, web, "web was not restarted with catalog\n{log}");
 }
+
+/// Any `fed restart` replaces the supervisor. The new one has to wait out a
+/// cooldown that began under the old one, and then restart the service.
+#[test]
+fn test_new_supervisor_honours_an_open_circuit_breaker() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let workdir = temp_dir.path();
+    let config_path = create_test_config(
+        &temp_dir,
+        r#"
+services:
+  worker:
+    process: sleep 300
+    restart: always
+    circuit_breaker: { restart_threshold: 1, window_secs: 60, cooldown_secs: 12 }
+  other:
+    process: sleep 300
+"#,
+    );
+    let start = run_fed(&config_path, workdir, &["start", "worker", "other"]);
+    assert!(start.status.success(), "start failed: {}", combined(&start));
+    wait_for_attached_supervisor(workdir, Duration::from_secs(10));
+    let old = service_pid(workdir, "worker").unwrap();
+    let breaker_is_open = || {
+        open_lock_db(workdir).is_some_and(|db| {
+            db.query_row(
+                "SELECT circuit_breaker_open_until > datetime('now') FROM services \
+                 WHERE id = 'worker'",
+                [],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .is_ok_and(|open| open == Some(true))
+        })
+    };
+
+    kill9(old);
+    let killed = Instant::now();
+    while !breaker_is_open() {
+        assert!(
+            killed.elapsed() < Duration::from_secs(20),
+            "the circuit breaker did not open"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let opened = Instant::now();
+    let restart = run_fed(&config_path, workdir, &["restart", "other"]);
+    let new = wait_for_new_pid(workdir, "worker", old, Duration::from_secs(25));
+    let waited = opened.elapsed();
+    let _ = run_fed(&config_path, workdir, &["stop"]);
+
+    assert!(restart.status.success(), "{}", combined(&restart));
+    assert!(
+        new.is_some(),
+        "'worker' was not restarted after the cooldown"
+    );
+    assert!(
+        waited > Duration::from_secs(9),
+        "restarted after {waited:?}, during the cooldown"
+    );
+}

@@ -218,7 +218,9 @@ impl SqliteStateTracker {
                 let count: u32 = conn.query_row(
                     "SELECT COUNT(*) FROM restart_history
                      WHERE service_id = ?1
-                     AND datetime(restarted_at) > datetime('now', ?2)",
+                     AND datetime(restarted_at) > datetime('now', ?2)
+                     AND datetime(restarted_at) > COALESCE(
+                         (SELECT circuit_breaker_open_until FROM services WHERE id = ?1), '')",
                     rusqlite::params![&service_id, format!("-{} seconds", window_secs)],
                     |row| row.get(0),
                 )?;
@@ -237,6 +239,9 @@ impl SqliteStateTracker {
     /// # Arguments
     /// * `service_id` - The service to open the circuit breaker for
     /// * `cooldown_secs` - How long the circuit breaker should remain open
+    ///
+    /// The failure that opened it is not counted towards `max_retries`, because
+    /// no restart followed.
     #[must_use = "ignoring this result may cause the circuit breaker to not open - service may restart in a crash loop"]
     pub async fn open_circuit_breaker(
         &mut self,
@@ -247,7 +252,8 @@ impl SqliteStateTracker {
 
         self.with_transaction(move |tx| {
             tx.execute(
-                "UPDATE services SET circuit_breaker_open_until = datetime('now', ?1)
+                "UPDATE services SET circuit_breaker_open_until = datetime('now', ?1),
+                 consecutive_failures = MAX(0, consecutive_failures - 1)
                  WHERE id = ?2",
                 rusqlite::params![format!("+{} seconds", cooldown_secs), &service_id],
             )?;
@@ -482,6 +488,41 @@ mod tests {
 
         assert!(tracker.check_circuit_breaker("web", 1, 60).await.unwrap());
         assert!(!tracker.check_circuit_breaker("web", 2, 60).await.unwrap());
+    }
+
+    /// Otherwise a cooldown shorter than the window ends with the breaker
+    /// opening again, and the service is never restarted.
+    #[tokio::test]
+    async fn restarts_before_a_cooldown_do_not_open_the_circuit_breaker_again() {
+        let (mut tracker, _temp_dir) = create_test_tracker().await;
+        register_test_service(&mut tracker, "web").await;
+        for _ in 0..3 {
+            tracker.record_restart("web").await.unwrap();
+        }
+        assert!(tracker.check_circuit_breaker("web", 3, 60).await.unwrap());
+
+        tracker.open_circuit_breaker("web", 0).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        tracker.record_restart("web").await.unwrap();
+
+        assert!(!tracker.check_circuit_breaker("web", 3, 60).await.unwrap());
+        assert!(tracker.check_circuit_breaker("web", 1, 60).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_failure_that_opens_the_circuit_breaker_is_not_a_used_retry() {
+        let (mut tracker, _temp_dir) = create_test_tracker().await;
+        register_test_service(&mut tracker, "web").await;
+        for _ in 0..2 {
+            tracker
+                .batch_health_update(vec![], vec!["web".to_string()])
+                .await
+                .unwrap();
+        }
+
+        tracker.open_circuit_breaker("web", 60).await.unwrap();
+
+        assert_eq!(tracker.get_consecutive_failures("web").await, Some(1));
     }
 
     #[tokio::test]
