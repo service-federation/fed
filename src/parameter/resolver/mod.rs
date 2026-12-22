@@ -576,10 +576,11 @@ impl Resolver {
             .collect();
 
         if !non_secret_generate.is_empty() {
-            let generate_results = super::generate::resolve_generate_params(
+            let generate_results = super::generate::resolve_with_data(
                 &non_secret_generate,
-                &HashMap::new(), // Non-secrets have no persisted values.
-                &parameters,     // Already-resolved params (ports, secrets, defaults).
+                &HashMap::new(),        // Non-secrets have no persisted values.
+                &parameters,            // Already-resolved params (ports, secrets, defaults).
+                &self.sensitive_params, // Never read by the shell as a command.
             )?;
             for result in generate_results {
                 if result.was_generated {
