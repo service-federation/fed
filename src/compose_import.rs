@@ -347,7 +347,23 @@ pub fn expand(config: &mut Config, work_dir: &Path) -> Result<()> {
         }
         let user_override = override_beside(&path);
         let environment = environment_at_load(&options, &config.parameters);
-        let model = inspect(&options, &path, user_override.as_deref(), &environment)?;
+        let mut model = inspect(
+            &options,
+            &path,
+            user_override.as_deref(),
+            &environment,
+            None,
+        )?;
+        if names_its_default(&model, &path, user_override.as_deref()) {
+            let other = inspect(
+                &options,
+                &path,
+                user_override.as_deref(),
+                &environment,
+                Some("fed-other-project"),
+            )?;
+            mark_explicit_names(&mut model, &other);
+        }
         inspected.push((options, path, user_override, model));
     }
     // All files first: one may join a network that a later one creates.
@@ -384,11 +400,59 @@ fn created_networks<'a>(
     })
 }
 
+/// Set by [`mark_explicit_names`].
+const EXPLICIT_NAME: &str = "x-fed-explicit-name";
+
 /// Whether the file names the volume or network itself, instead of leaving it to
 /// Compose.
 fn explicitly_named(model: &Value, key: &str, value: &Value) -> bool {
+    value.get(EXPLICIT_NAME).is_some() || !has_default_name(model, key, value)
+}
+
+fn has_default_name(model: &Value, key: &str, value: &Value) -> bool {
     let project = model.get("name").and_then(Value::as_str).unwrap_or("");
-    value.get("name").and_then(Value::as_str) != Some(&format!("{project}_{key}"))
+    value.get("name").and_then(Value::as_str) == Some(&format!("{project}_{key}"))
+}
+
+/// Whether the file may give a volume or network the very name that Compose
+/// would. That is how a volume made by `docker compose up` is kept in use.
+fn names_its_default(model: &Value, path: &Path, user_override: Option<&Path>) -> bool {
+    let has_default_names = ["volumes", "networks"].iter().any(|kind| {
+        own_resources(model, kind).any(|(key, value)| has_default_name(model, key, value))
+    });
+    has_default_names
+        && [Some(path), user_override]
+            .into_iter()
+            .flatten()
+            .any(|file| {
+                // Asking Compose again takes time, so only when the text allows it.
+                std::fs::read_to_string(file).is_ok_and(|text| {
+                    text.lines().any(|line| {
+                        line.starts_with("include:")
+                            || (line.contains("name:") && !line.starts_with("name:"))
+                    })
+                })
+            })
+}
+
+/// Mark the names in `model` that stay the same in `other`, which is the same
+/// file under another project name.
+fn mark_explicit_names(model: &mut Value, other: &Value) {
+    for kind in ["volumes", "networks"] {
+        let Some(resources) = model.get_mut(kind).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (key, value) in resources {
+            let name_in_other = other
+                .get(kind)
+                .and_then(|resources| resources.get(key)?.get("name"));
+            if value.get("name") == name_in_other
+                && let Some(value) = value.as_object_mut()
+            {
+                value.insert(EXPLICIT_NAME.to_string(), Value::Bool(true));
+            }
+        }
+    }
 }
 
 /// The file `docker compose` uses in `dir` when it is not told which one, in
@@ -458,9 +522,14 @@ fn inspect(
     path: &Path,
     user_override: Option<&Path>,
     environment: &HashMap<String, String>,
+    project: Option<&str>,
 ) -> Result<Value> {
     let mut command = std::process::Command::new(runtime::binary());
-    command.arg("compose").arg("-f").arg(path);
+    command.arg("compose");
+    if let Some(project) = project {
+        command.args(["-p", project]);
+    }
+    command.arg("-f").arg(path);
     if let Some(user_override) = user_override {
         command.arg("-f").arg(user_override);
     }

@@ -479,6 +479,36 @@ fn data_from_plain_compose_is_pointed_out_once() {
     assert!(!second.contains(&old), "{second}");
 }
 
+/// The name is the one Compose would choose, so it looks like no choice at all.
+#[test]
+#[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker (CI: cargo test --features docker-tests)
+fn a_volume_named_as_advised_keeps_the_data_of_plain_compose() {
+    let project = format!("fed-test-shop-{:08x}", rand_suffix());
+    let old = format!("{project}_data");
+    let _volumes = Volumes(vec![old.clone()]);
+    docker(&["volume", "create", &old]);
+    let checkout = Checkout::new(
+        "unused",
+        Some("compose: [./compose.yaml]\nentrypoint: db\n"),
+    );
+    let compose = format!(
+        "name: {project}\nservices:\n  db:\n    image: redis:7-alpine\n    command: sleep 600\n    volumes: ['data:/data']\nvolumes:\n  data:\n    name: {old}\n"
+    );
+    fs::write(checkout.0.path().join("compose.yaml"), compose).unwrap();
+
+    let start = checkout.fed(&["start"]);
+    let container = docker(&["ps", "-q", "--filter", &checkout.label()]);
+    let used = docker(&[
+        "inspect",
+        "--format",
+        "{{range .Mounts}}{{.Name}}{{end}}",
+        &container,
+    ]);
+
+    assert_eq!(used, old);
+    assert!(!start.contains(&old), "{start}");
+}
+
 #[test]
 #[cfg_attr(not(feature = "docker-tests"), ignore)] // Requires Docker (CI: cargo test --features docker-tests)
 fn isolated_files_still_share_a_network_that_one_of_them_creates() {
