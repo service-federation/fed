@@ -842,7 +842,9 @@ async fn run() -> anyhow::Result<()> {
                 commands::run_restart(&mut orchestrator, &config, services, &out).await?;
             }
             Commands::Status { json, tag } => {
-                commands::run_status(&orchestrator, &config, json, tag, &out).await?;
+                // The orchestrator's config also has the imported services.
+                commands::run_status(&orchestrator, orchestrator.get_config(), json, tag, &out)
+                    .await?;
             }
             Commands::Logs {
                 service,
