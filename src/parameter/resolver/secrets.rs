@@ -350,6 +350,9 @@ impl Resolver {
         let generated_env_key = crate::fed_dir::GENERATED_SECRETS_REL.to_string();
         let cache_path = crate::fed_dir::secrets_cache_path(&work_dir);
         let cache_source = crate::cloud::vault_source(&work_dir);
+        // A link that cannot be read does not say whether the cache is wanted,
+        // so the cache is left in place until it can.
+        let link_error = crate::cloud::load_link(&work_dir).err();
         let memory_only = self.secret_cache == crate::orchestrator::SecretCacheMode::Memory;
 
         // File-cache safety gate: the cache holds real secret values, so it must
@@ -363,7 +366,7 @@ impl Resolver {
             // file-backed cache before resolving anything. Failing to remove it
             // must be loud; silently leaving plaintext behind would violate the
             // mode's central promise.
-            if cache_path.exists() {
+            if cache_path.exists() && link_error.is_none() {
                 std::fs::remove_file(&cache_path).map_err(|e| {
                     Error::Filesystem(format!(
                         "Cannot remove plaintext vault secrets cache '{}' for memory mode: {}",
@@ -456,6 +459,12 @@ impl Resolver {
             .chain(analysis.missing_optional_manual.iter().cloned())
             .filter(|name| self.name_in_scope(name))
             .collect();
+        // These can only come from the linked project.
+        if !queried_names.is_empty()
+            && let Some(error) = link_error
+        {
+            return Err(error);
+        }
         if !queried_names.is_empty() && !self.offline {
             let ttl = crate::cloud::vault_ttl();
             let ttl_covers = ttl.as_secs() > 0
@@ -1477,6 +1486,40 @@ mod tests {
         link("catalog");
         let err = resolve(true).unwrap_err().to_string();
         assert!(err.contains("API_KEY"), "got: {err}");
+    }
+
+    #[test]
+    fn an_unreadable_link_is_reported_instead_of_looking_unlinked() {
+        use crate::config::{Config, Parameter};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join(".fed")).unwrap();
+        std::fs::write(
+            temp_dir.path().join(".fed/cloud.yaml"),
+            "org: acme\nproject: web\nsecret_cache: File\n",
+        )
+        .unwrap();
+        let cache = temp_dir.path().join(".fed/secrets.cache.env");
+        std::fs::write(&cache, "API_KEY=cached\n").unwrap();
+
+        let mut config = Config::default();
+        config.parameters.insert(
+            "API_KEY".to_string(),
+            Parameter {
+                param_type: Some("secret".to_string()),
+                source: Some("manual".to_string()),
+                optional: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut resolver = Resolver::new();
+        resolver.set_work_dir(temp_dir.path());
+
+        let err = resolver.resolve_parameters(&mut config).unwrap_err();
+
+        assert!(err.to_string().contains("cloud.yaml"), "got: {err}");
+        assert!(cache.exists(), "the cache may well be wanted");
     }
 
     #[test]

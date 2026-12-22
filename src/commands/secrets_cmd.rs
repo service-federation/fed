@@ -20,7 +20,7 @@ fn context(work_dir: &Path) -> Result<(cloud::Credentials, cloud::CloudLink)> {
     let Some(creds) = cloud::load_credentials() else {
         bail!("not signed in — run `fed login`");
     };
-    let Some(link) = cloud::load_link(work_dir) else {
+    let Some(link) = cloud::load_link(work_dir)? else {
         bail!("this checkout isn't linked — run `fed link org/project`");
     };
     Ok((creds, link))
